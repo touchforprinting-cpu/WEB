@@ -36,7 +36,7 @@ export function SavedDirectoryView({
 
   if (entries.length === 0) {
     return (
-      <div className="bg-white border border-slate-200 rounded-lg p-12 text-center space-y-4">
+      <div className="bg-white border border-slate-200 rounded-lg p-6 sm:p-12 text-center space-y-4">
         <div className="w-11 h-11 mx-auto rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-500">
           <Building2 className="w-5 h-5" />
         </div>
@@ -53,7 +53,7 @@ export function SavedDirectoryView({
         <button
           type="button"
           onClick={onGoSearch}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors"
+          className="min-h-[44px] inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors"
         >
           <Search className="w-4 h-4" />
           <span>{lang === 'ar' ? 'ابدأ البحث البحري' : 'Start Maritime Search'}</span>
@@ -63,14 +63,14 @@ export function SavedDirectoryView({
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4 bg-white border border-slate-200 rounded-lg px-5 py-4">
+    <div className="space-y-4 sm:space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 bg-white border border-slate-200 rounded-lg px-4 sm:px-5 py-4">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">
+          <h2 className="text-base sm:text-lg font-semibold text-slate-900">
             {lang === 'ar' ? 'السجل البحري الخاص المحفوظ' : 'Saved Maritime Directory'}
           </h2>
           <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-            {entries.length} {lang === 'ar' ? 'شركة وسفينة محفوظة محلياً' : 'saved records'}
+            {entries.length} {lang === 'ar' ? 'شركة وسفينة محفوظة' : 'saved records'}
           </p>
         </div>
 
@@ -83,13 +83,93 @@ export function SavedDirectoryView({
             placeholder={
               lang === 'ar' ? 'تصفية بالاسم أو النطاق أو الإيميل...' : 'Filter by name, domain, email...'
             }
-            className="w-full ps-9 pe-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-cyan-800"
+            className="w-full min-h-[44px] sm:min-h-[38px] ps-9 pe-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-cyan-800"
           />
         </div>
       </div>
 
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Mobile Card View */}
+        <div className="md:hidden divide-y divide-slate-200">
+          {filtered.map((entry) => {
+            const { result } = entry;
+            const verifiedCount = result.contacts.filter(
+              (c) =>
+                c.verification?.verdict === 'verified_real' ||
+                c.verification?.verdict === 'domain_active_cited'
+            ).length;
+            return (
+              <div key={entry.id} className="p-4 space-y-3">
+                <div className="flex items-start gap-2.5">
+                  {result.vessel ? (
+                    <Anchor className="w-4 h-4 text-cyan-800 shrink-0 mt-0.5" />
+                  ) : (
+                    <Building2 className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="font-semibold text-sm text-slate-900 leading-snug">
+                      {result.vessel ? `${result.vessel.vesselName} — ` : ''}
+                      {result.company.companyName}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      {result.company.headquarters || result.company.country || 'Maritime Entity'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+                  <span className="font-mono text-slate-700 truncate" dir="ltr">
+                    {result.company.officialDomain || '—'}
+                  </span>
+                  <span className="tabular-nums text-slate-600 shrink-0">
+                    <strong className="text-emerald-700">{verifiedCount}</strong> / {result.contacts.length}{' '}
+                    {lang === 'ar' ? 'موثق' : 'verified'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    {new Date(entry.savedAt).toLocaleDateString(
+                      lang === 'ar' ? 'ar-EG' : 'en-US'
+                    )}
+                  </span>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onOpenEntry(result)}
+                      className="min-h-[42px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-cyan-900 bg-cyan-50 border border-cyan-200 hover:bg-cyan-100 rounded-md transition-colors whitespace-nowrap"
+                    >
+                      <ArrowUpLeft className="w-3.5 h-3.5" />
+                      <span>{lang === 'ar' ? 'فتح الملف' : 'Open'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => exportMaritimeResultCsv(result)}
+                      className="min-w-[42px] min-h-[42px] inline-flex items-center justify-center text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
+                      title="CSV"
+                      aria-label="Export CSV"
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteEntry(entry.id)}
+                      className="min-w-[42px] min-h-[42px] inline-flex items-center justify-center text-slate-500 hover:text-red-700 bg-slate-100 hover:bg-red-50 rounded-md transition-colors"
+                      title={lang === 'ar' ? 'حذف' : 'Delete'}
+                      aria-label={lang === 'ar' ? 'حذف' : 'Delete'}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 text-start">

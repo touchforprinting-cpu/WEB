@@ -158,24 +158,29 @@ export function OwnerControlCenter({
 
   if (!user) {
     return (
-      <div className="bg-white border border-slate-200 rounded-lg p-8 sm:p-10 max-w-xl mx-auto text-center space-y-5">
+      <div className="bg-white border border-slate-200 rounded-lg p-5 sm:p-10 max-w-xl mx-auto text-center space-y-5">
         <div className="w-12 h-12 mx-auto rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-cyan-900">
           <ShieldCheck className="w-6 h-6" />
         </div>
         <div className="space-y-2">
-          <h2 className="text-xl font-bold text-slate-900">
+          <p className="text-xs font-semibold text-cyan-800">
+            {lang === 'ar'
+              ? 'إدارة خاصة · شركة ليوبارد مارين'
+              : 'Private Supervision · Leopard Marine'}
+          </p>
+          <h2 className="text-lg sm:text-xl font-bold text-slate-900">
             {lang === 'ar' ? 'بوابة تحكم المالك والمشرفين' : 'Owner & Admin Control Center'}
           </h2>
           <p className="text-sm text-slate-600 leading-relaxed">
             {lang === 'ar'
-              ? 'سجّل الدخول بحساب جوجل المصرّح له (مثل kdoda151@gmail.com) للوصول إلى كافة صلاحيات المالك: تعديل إعدادات الموقع، إدارة الصلاحيات، وإضافة وتعديل بيانات الشركات والإيميلات.'
-              : 'Sign in with your authorized Google account (e.g. kdoda151@gmail.com) to manage site configuration, access roles, and custom maritime directory entries.'}
+              ? 'سجّل الدخول بحساب جوجل المصرّح له للوصول إلى كافة صلاحيات المالك: تعديل إعدادات الموقع، إدارة الصلاحيات، وإضافة وتعديل بيانات الشركات والإيميلات.'
+              : 'Sign in with your authorized Google account to manage site configuration, access roles, and custom maritime directory entries.'}
           </p>
         </div>
         <button
           type="button"
           onClick={handleSignIn}
-          className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors"
+          className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors"
         >
           <LogIn className="w-4 h-4" />
           <span>{lang === 'ar' ? 'تسجيل الدخول بحساب Google' : 'Sign in with Google'}</span>
@@ -191,13 +196,13 @@ export function OwnerControlCenter({
 
   if (userRole === 'viewer') {
     return (
-      <div className="bg-white border border-slate-200 rounded-lg p-8 max-w-xl mx-auto text-center space-y-3">
+      <div className="bg-white border border-slate-200 rounded-lg p-6 sm:p-8 max-w-xl mx-auto text-center space-y-3">
         <h2 className="text-lg font-semibold text-slate-900">
           {lang === 'ar' ? 'الحساب مسجل كعضو عادي' : 'Standard Member Access'}
         </h2>
-        <p className="text-sm text-slate-600">
+        <p className="text-sm text-slate-600 leading-relaxed">
           {lang === 'ar'
-            ? `الحساب الحالي (${user.email}) لا يملك صلاحية المالك أو المشرف. يرجى تسجيل الدخول بحساب المالك المصرّح له أو طلب الصلاحية من المالك.`
+            ? `الحساب الحالي (${user.email}) لا يملك صلاحية المالك أو المشرف. يرجى تسجيل الدخول بحساب المالك المصرّح له أو طلب الصلاحية من إدارة شركة ليوبارد مارين.`
             : `Signed in as ${user.email}. Owner or Admin role is required to modify site settings.`}
         </p>
       </div>
@@ -405,12 +410,12 @@ export function OwnerControlCenter({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6">
       {/* Owner Status Header */}
-      <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
+      <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1 min-w-0">
           <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700">
-            <UserCheck className="w-4 h-4" />
+            <UserCheck className="w-4 h-4 shrink-0" />
             <span>
               {userRole === 'owner'
                 ? lang === 'ar'
@@ -421,12 +426,12 @@ export function OwnerControlCenter({
                   : 'Admin Access Active'}
             </span>
           </div>
-          <h2 className="text-xl font-bold text-slate-900">
+          <h2 className="text-lg sm:text-xl font-bold text-slate-900">
             {lang === 'ar'
-              ? 'مركز تحكم المالك وإدارة الموقع'
-              : 'Owner Site & Access Control'}
+              ? 'مركز تحكم المالك · شركة ليوبارد مارين'
+              : 'Owner Control Center · Leopard Marine'}
           </h2>
-          <p className="text-xs text-slate-500 font-mono" dir="ltr">
+          <p className="text-xs text-slate-500 font-mono truncate" dir="ltr">
             {user.email}
           </p>
         </div>
@@ -442,7 +447,7 @@ export function OwnerControlCenter({
               })
               .catch(() => {});
           }}
-          className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0"
+          className="min-h-[42px] sm:min-h-[36px] inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0"
         >
           {copiedLink ? (
             <>
@@ -460,7 +465,7 @@ export function OwnerControlCenter({
 
       {/* 1. Site Branding & Presets (Owners Only) */}
       {userRole === 'owner' && (
-        <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+        <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-5">
           <div className="border-b border-slate-200 pb-4">
             <h3 className="text-base font-semibold text-slate-900">
               {lang === 'ar'
@@ -607,7 +612,7 @@ export function OwnerControlCenter({
                     placeholder={
                       lang === 'ar' ? 'أضف شركة أو سفينة...' : 'Add company or vessel...'
                     }
-                    className="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-md"
+                    className="flex-1 min-h-[42px] sm:min-h-[36px] px-3 py-1.5 text-xs border border-slate-300 rounded-md"
                   />
                   <button
                     type="button"
@@ -621,7 +626,8 @@ export function OwnerControlCenter({
                         setNewPreset('');
                       }
                     }}
-                    className="px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-md"
+                    className="min-w-[42px] min-h-[42px] sm:min-w-[36px] sm:min-h-[36px] inline-flex items-center justify-center px-3 py-1.5 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-md"
+                    aria-label={lang === 'ar' ? 'إضافة' : 'Add'}
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -633,11 +639,11 @@ export function OwnerControlCenter({
               <p className="text-xs text-red-700">{settingsError}</p>
             )}
 
-            <div className="flex items-center gap-3 pt-2">
+            <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="submit"
                 disabled={savingSettings}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 disabled:opacity-50 rounded-md transition-colors"
+                className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 disabled:opacity-50 rounded-md transition-colors"
               >
                 {savingSettings ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -659,7 +665,7 @@ export function OwnerControlCenter({
 
       {/* 2. Owners & Admins Roster */}
       {userRole === 'owner' && (
-        <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+        <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-5">
           <div className="border-b border-slate-200 pb-4">
             <h3 className="text-base font-semibold text-slate-900">
               {lang === 'ar'
@@ -739,12 +745,12 @@ export function OwnerControlCenter({
               value={newAdminEmail}
               onChange={(e) => setNewAdminEmail(e.target.value)}
               placeholder="email@gmail.com"
-              className="sm:col-span-2 px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+              className="sm:col-span-2 min-h-[42px] sm:min-h-[38px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
             />
             <select
               value={newAdminRole}
               onChange={(e) => setNewAdminRole(e.target.value as 'owner' | 'admin')}
-              className="px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
             >
               <option value="owner">
                 {lang === 'ar' ? 'مالك (تحكم كامل)' : 'Owner (Full Control)'}
@@ -756,7 +762,7 @@ export function OwnerControlCenter({
             <button
               type="submit"
               disabled={adminActionLoading}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors whitespace-nowrap"
+              className="min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{lang === 'ar' ? 'إضافة صلاحية' : 'Grant Access'}</span>
@@ -767,7 +773,7 @@ export function OwnerControlCenter({
       )}
 
       {/* 3. Add / Edit Custom Maritime Company & Procurement Contact */}
-      <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+      <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-4">
         <div className="border-b border-slate-200 pb-4">
           <h3 className="text-base font-semibold text-slate-900">
             {lang === 'ar'
@@ -784,7 +790,7 @@ export function OwnerControlCenter({
               value={customCompany}
               onChange={(e) => setCustomCompany(e.target.value)}
               placeholder={lang === 'ar' ? 'اسم الشركة الملاحية *' : 'Company Name *'}
-              className="px-3 py-2 border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 border border-slate-300 rounded-md"
             />
             <input
               type="text"
@@ -792,14 +798,14 @@ export function OwnerControlCenter({
               value={customDomain}
               onChange={(e) => setCustomDomain(e.target.value)}
               placeholder="domain.com"
-              className="px-3 py-2 font-mono border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 font-mono border border-slate-300 rounded-md"
             />
             <input
               type="text"
               value={customVessel}
               onChange={(e) => setCustomVessel(e.target.value)}
               placeholder={lang === 'ar' ? 'اسم السفينة (اختياري)' : 'Vessel Name (optional)'}
-              className="px-3 py-2 border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 border border-slate-300 rounded-md"
             />
             <input
               type="text"
@@ -807,28 +813,28 @@ export function OwnerControlCenter({
               value={customImo}
               onChange={(e) => setCustomImo(e.target.value)}
               placeholder="IMO (optional)"
-              className="px-3 py-2 font-mono border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 font-mono border border-slate-300 rounded-md"
             />
             <input
               type="text"
               value={customContactName}
               onChange={(e) => setCustomContactName(e.target.value)}
               placeholder={lang === 'ar' ? 'اسم المدير / المسؤول' : 'Contact Name'}
-              className="px-3 py-2 border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 border border-slate-300 rounded-md"
             />
             <input
               type="text"
               value={customContactRole}
               onChange={(e) => setCustomContactRole(e.target.value)}
               placeholder={lang === 'ar' ? 'المنصب (مثل مدير المشتريات)' : 'Role / Title'}
-              className="px-3 py-2 border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 border border-slate-300 rounded-md"
             />
             <select
               value={customContactDept}
               onChange={(e) =>
                 setCustomContactDept(e.target.value as MaritimeContact['department'])
               }
-              className="px-3 py-2 border border-slate-300 rounded-md bg-white"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 border border-slate-300 rounded-md bg-white"
             >
               <option value="procurement">{lang === 'ar' ? 'المشتريات' : 'Procurement'}</option>
               <option value="management">{lang === 'ar' ? 'الإدارة العليا' : 'Management'}</option>
@@ -844,7 +850,7 @@ export function OwnerControlCenter({
               value={customContactEmail}
               onChange={(e) => setCustomContactEmail(e.target.value)}
               placeholder="procurement@company.com"
-              className="px-3 py-2 font-mono border border-slate-300 rounded-md"
+              className="min-h-[42px] sm:min-h-[38px] px-3 py-2 font-mono border border-slate-300 rounded-md"
             />
           </div>
 
@@ -852,7 +858,7 @@ export function OwnerControlCenter({
             <button
               type="submit"
               disabled={savingEntry}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 disabled:opacity-50 rounded-md transition-colors"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 disabled:opacity-50 rounded-md transition-colors"
             >
               {savingEntry ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -873,7 +879,7 @@ export function OwnerControlCenter({
       </section>
 
       {/* 4. Manage Cloud Directory Entries */}
-      <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+      <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-4">
         <div className="border-b border-slate-200 pb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-semibold text-slate-900">
@@ -900,7 +906,7 @@ export function OwnerControlCenter({
                 key={entry.id}
                 className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
               >
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="font-semibold text-slate-900 truncate">
                     {entry.result.vessel ? `${entry.result.vessel.vesselName} — ` : ''}
                     {entry.result.company.companyName}
@@ -914,7 +920,7 @@ export function OwnerControlCenter({
                   <button
                     type="button"
                     onClick={() => onOpenEntry(entry.result)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-cyan-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
+                    className="min-h-[40px] sm:min-h-[32px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-cyan-900 bg-slate-100 hover:bg-slate-200 rounded transition-colors"
                   >
                     <ArrowUpLeft className="w-3.5 h-3.5" />
                     <span>{lang === 'ar' ? 'فتح' : 'Open'}</span>
@@ -922,8 +928,9 @@ export function OwnerControlCenter({
                   <button
                     type="button"
                     onClick={() => onDeleteEntry(entry.id)}
-                    className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
+                    className="min-w-[40px] min-h-[40px] sm:min-w-[32px] sm:min-h-[32px] inline-flex items-center justify-center p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
                     title={lang === 'ar' ? 'حذف السجل' : 'Delete entry'}
+                    aria-label={lang === 'ar' ? 'حذف السجل' : 'Delete entry'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

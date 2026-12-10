@@ -43,18 +43,21 @@ export function VerificationDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/55 p-0 sm:p-4"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
     >
       <div
-        className="w-full max-w-xl bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden"
+        className="w-full max-w-xl bg-white border border-slate-200 rounded-t-2xl sm:rounded-lg shadow-xl overflow-hidden pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-slate-50">
+        <div className="sm:hidden pt-2.5 pb-1 flex justify-center bg-slate-50">
+          <span className="w-10 h-1 rounded-full bg-slate-300" aria-hidden="true" />
+        </div>
+        <div className="flex items-center justify-between px-4 sm:px-6 py-3 sm:py-4 border-b border-slate-200 bg-slate-50">
           <div className="min-w-0">
-            <h3 className="text-base font-semibold text-slate-900 truncate">
+            <h3 className="text-sm sm:text-base font-semibold text-slate-900 truncate">
               {lang === 'ar' ? 'تقرير التحقق التقني للبريد' : 'Technical Email Verification Report'}
             </h3>
             {contactName && (
@@ -64,16 +67,16 @@ export function VerificationDetailModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded-md transition-colors"
+            className="min-w-[44px] min-h-[44px] -me-2 inline-flex items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded-md transition-colors shrink-0"
             aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5 sm:w-4 sm:h-4" />
           </button>
         </div>
 
-        <div className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+        <div className="p-4 sm:p-6 space-y-4 sm:space-y-5 max-h-[82vh] sm:max-h-[80vh] overflow-y-auto">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200">
-            <div className="font-mono text-sm font-semibold text-slate-900 break-all" dir="ltr">
+            <div className="font-mono text-xs sm:text-sm font-semibold text-slate-900 break-all" dir="ltr">
               {verification.email}
             </div>
             <VerificationStatus verdict={verification.verdict} hasEmail lang={lang} />

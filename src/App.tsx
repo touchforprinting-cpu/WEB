@@ -511,13 +511,13 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar Contract: 3 zones separated by gap-8 */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
-        <div className="flex items-center gap-3 shrink-0">
+      {/* Top Bar Contract: compact 48px on mobile (<=15% sticky cap with bottom bar), 64px on desktop */}
+      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-6 h-12 md:h-16 flex items-center justify-between gap-3 md:gap-8">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
           <button
             type="button"
             onClick={() => setMobileMenuOpen((v) => !v)}
-            className="lg:hidden p-2 -ms-2 text-slate-600 hover:text-slate-900 rounded-md"
+            className="lg:hidden min-w-[44px] min-h-[44px] -ms-2 inline-flex items-center justify-center text-slate-600 hover:text-slate-900 rounded-md"
             aria-label={lang === 'ar' ? 'القائمة' : 'Menu'}
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -528,9 +528,14 @@ export default function App() {
               e.preventDefault();
               setView('discover');
             }}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            className="flex items-baseline gap-2 min-w-0 whitespace-nowrap shrink-0"
           >
-            {lang === 'ar' ? siteSettings.siteNameAr : siteSettings.siteNameEn}
+            <span className="text-base md:text-lg font-bold tracking-tight text-slate-900">
+              {lang === 'ar' ? siteSettings.siteNameAr : siteSettings.siteNameEn}
+            </span>
+            <span className="hidden sm:inline text-xs font-medium text-cyan-800">
+              · {lang === 'ar' ? 'ليوبارد مارين' : 'Leopard Marine'}
+            </span>
           </a>
         </div>
 
@@ -576,7 +581,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => exportMaritimeResultCsv(result)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[36px] md:min-h-[38px] inline-flex items-center gap-1.5 px-3 sm:px-4 py-1.5 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               <span>{lang === 'ar' ? 'تصدير CSV' : 'Export CSV'}</span>
@@ -585,7 +590,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setView(view === 'verify' ? 'discover' : 'verify')}
-              className="px-4 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[36px] md:min-h-[38px] px-3 sm:px-4 py-1.5 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               {view === 'verify'
                 ? lang === 'ar'
@@ -600,12 +605,41 @@ export default function App() {
       </header>
 
       <div className="flex-1 flex relative max-w-[1600px] w-full mx-auto">
-        {/* Sidebar Navigation */}
+        {mobileMenuOpen && (
+          <div
+            className="fixed inset-0 z-40 bg-slate-950/40 backdrop-blur-[1px] lg:hidden"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+
+        {/* Sidebar Navigation (Static on Desktop, Slide-Out Drawer on Mobile/Tablet) */}
         <aside
           className={`${
-            mobileMenuOpen ? 'fixed inset-y-16 start-0 z-40 block' : 'hidden'
-          } lg:block w-64 shrink-0 bg-white border-e border-slate-200 p-4 space-y-6 overflow-y-auto`}
+            mobileMenuOpen
+              ? 'fixed inset-y-0 start-0 z-50 block w-72 max-w-[85vw] shadow-2xl'
+              : 'hidden'
+          } lg:block lg:static lg:w-64 shrink-0 bg-white border-e border-slate-200 p-4 space-y-5 overflow-y-auto pb-safe`}
         >
+          <div className="flex lg:hidden items-center justify-between pb-3 border-b border-slate-200">
+            <div className="min-w-0">
+              <div className="text-sm font-bold text-slate-900 truncate">
+                {lang === 'ar' ? siteSettings.siteNameAr : siteSettings.siteNameEn}
+              </div>
+              <div className="text-[11px] text-cyan-800 font-medium truncate">
+                {lang === 'ar' ? 'تحت إشراف شركة ليوبارد مارين' : 'Supervised by Leopard Marine'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="min-w-[44px] min-h-[44px] -me-2 inline-flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-md"
+              aria-label={lang === 'ar' ? 'إغلاق القائمة' : 'Close menu'}
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
           <div className="space-y-1">
             <p className="px-2.5 text-xs font-semibold text-slate-400 mb-2">
               {lang === 'ar' ? 'مساحة العمل' : 'Workspace'}
@@ -667,7 +701,7 @@ export default function App() {
                     type="button"
                     onClick={() => executeSearch(label, presetMeta?.type ?? 'auto')}
                     disabled={loading}
-                    className="w-full flex items-center justify-between gap-2 px-2.5 py-2 text-start text-xs rounded-md text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors disabled:opacity-50"
+                    className="w-full min-h-[42px] lg:min-h-[34px] flex items-center justify-between gap-2 px-2.5 py-2 text-start text-xs rounded-md text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors disabled:opacity-50"
                   >
                     <span className="font-medium truncate">{label}</span>
                     <span className="text-[11px] text-slate-400 shrink-0">
@@ -693,7 +727,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setLang('ar')}
-                className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                className={`min-h-[38px] lg:min-h-[32px] py-1.5 text-xs font-medium rounded transition-colors ${
                   lang === 'ar'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -704,7 +738,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setLang('en')}
-                className={`py-1.5 text-xs font-medium rounded transition-colors ${
+                className={`min-h-[38px] lg:min-h-[32px] py-1.5 text-xs font-medium rounded transition-colors ${
                   lang === 'en'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -732,7 +766,7 @@ export default function App() {
                         );
                       });
                     }}
-                    className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors"
+                    className="w-full min-h-[42px] lg:min-h-[36px] flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-cyan-900 hover:bg-cyan-950 rounded-md transition-colors"
                   >
                     <LogIn className="w-3.5 h-3.5 shrink-0" />
                     <span>{lang === 'ar' ? 'دخول المالك (Google)' : 'Owner Sign In'}</span>
@@ -766,7 +800,7 @@ export default function App() {
                     onClick={() => {
                       signOutAccount().catch(() => {});
                     }}
-                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-200 rounded transition-colors"
+                    className="w-full min-h-[38px] lg:min-h-[32px] inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-200 rounded transition-colors"
                   >
                     <LogOut className="w-3 h-3" />
                     <span>{lang === 'ar' ? 'تسجيل الخروج' : 'Sign Out'}</span>
@@ -775,10 +809,21 @@ export default function App() {
               )}
             </div>
           )}
+
+          <div className="border-t border-slate-200 pt-4 px-2.5 space-y-1 text-[11px] text-slate-500">
+            <div className="font-semibold text-slate-700">
+              {lang === 'ar' ? 'شركة ليوبارد مارين' : 'Leopard Marine'}
+            </div>
+            <p className="leading-relaxed">
+              {lang === 'ar'
+                ? 'منصة استخبارات بحرية خاصة وتحت إشراف شركة ليوبارد مارين.'
+                : 'Private platform under the supervision of Leopard Marine.'}
+            </p>
+          </div>
         </aside>
 
         {/* Main Content Area */}
-        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 space-y-6">
+        <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 pb-24 md:pb-8 space-y-5 sm:space-y-6">
           {view === 'verify' && <DirectVerifierView lang={lang} />}
 
           {view === 'directory' && (
@@ -820,16 +865,21 @@ export default function App() {
           {view === 'discover' && (
             <>
               {/* Command Search Hero */}
-              <section className="bg-slate-950 text-white border border-slate-800 rounded-lg p-6 sm:p-8 space-y-5">
+              <section className="bg-slate-950 text-white border border-slate-800 rounded-lg p-4 sm:p-8 space-y-4 sm:space-y-5">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="space-y-2 max-w-3xl">
+                    <p className="text-xs font-medium text-cyan-300">
+                      {lang === 'ar'
+                        ? 'منصة خاصة · تحت إشراف شركة ليوبارد مارين'
+                        : 'Private Maritime Platform · Supervised by Leopard Marine'}
+                    </p>
                     <h1
-                      className="text-2xl sm:text-3xl font-bold text-white tracking-tight leading-snug"
+                      className="text-xl sm:text-3xl font-bold text-white tracking-tight leading-snug"
                       style={{ textWrap: 'balance', letterSpacing: '0.005em' }}
                     >
                       {lang === 'ar' ? siteSettings.heroTitleAr : siteSettings.heroTitleEn}
                     </h1>
-                    <p className="text-sm text-slate-300 leading-relaxed">
+                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
                       {lang === 'ar'
                         ? siteSettings.heroSubtitleAr || DEFAULT_SITE_SETTINGS.heroSubtitleAr
                         : siteSettings.heroSubtitleEn || DEFAULT_SITE_SETTINGS.heroSubtitleEn}
@@ -837,7 +887,7 @@ export default function App() {
                   </div>
 
                   {/* Interactive Segmented Mode Selector */}
-                  <div className="flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-md shrink-0">
+                  <div className="flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-md max-w-full overflow-x-auto no-scrollbar shrink-0">
                     {(
                       [
                         { id: 'auto', ar: 'كشف تلقائي', en: 'Auto' },
@@ -849,7 +899,7 @@ export default function App() {
                         key={mode.id}
                         type="button"
                         onClick={() => setQueryMode(mode.id)}
-                        className={`px-3 py-1.5 text-xs font-medium rounded transition-colors duration-150 whitespace-nowrap shrink-0 ${
+                        className={`min-h-[38px] sm:min-h-[32px] px-3 py-1.5 text-xs font-medium rounded transition-colors duration-150 whitespace-nowrap shrink-0 ${
                           queryMode === mode.id
                             ? 'bg-white text-slate-950'
                             : 'text-slate-300 hover:text-white'
@@ -861,7 +911,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <form onSubmit={handleFormSubmit} className="flex flex-col sm:flex-row gap-3">
+                <form onSubmit={handleFormSubmit} className="flex flex-col sm:flex-row gap-2.5 sm:gap-3">
                   <div className="relative flex-1">
                     <Search className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2" />
                     <input
@@ -873,13 +923,13 @@ export default function App() {
                           ? 'مثال: MSC Gülsün أو Bahri أو Maersk أو IMO 9839430...'
                           : 'e.g. MSC Gülsün, Bahri, Oldendorff Carriers, or IMO 9839430...'
                       }
-                      className="w-full ps-10 pe-4 py-3.5 text-sm bg-white border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/50"
+                      className="w-full h-12 ps-10 pe-4 py-3 text-sm bg-white border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/50"
                     />
                   </div>
                   <button
                     type="submit"
                     disabled={loading || !query.trim()}
-                    className="inline-flex items-center justify-center gap-2 px-6 py-3.5 text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 rounded-md transition-colors duration-150 whitespace-nowrap shrink-0"
+                    className="h-12 inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 rounded-md transition-colors duration-150 whitespace-nowrap shrink-0"
                   >
                     {loading ? (
                       <>
@@ -895,7 +945,7 @@ export default function App() {
                   </button>
                 </form>
 
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-slate-400 pt-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-slate-400 pt-1">
                   <span>{lang === 'ar' ? 'تجربة سريعة:' : 'Try now:'}</span>
                   {siteSettings.presetQueries.slice(0, 5).map((label, idx) => {
                     const presetMeta = PRESET_QUERIES.find(
@@ -927,12 +977,12 @@ export default function App() {
 
               {/* Loading Skeleton State */}
               {loading && (
-                <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+                <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-5">
                   <div className="flex items-center gap-3 text-sm font-medium text-cyan-900">
                     <Loader2 className="w-5 h-5 animate-spin shrink-0" />
                     <span>{loadingMessages[loadingStage]}</span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
                     {[1, 2, 3, 4].map((i) => (
                       <div key={i} className="h-16 bg-slate-100 rounded-md" />
                     ))}
@@ -947,8 +997,8 @@ export default function App() {
 
               {/* Empty / Welcome Overview Split (when no search result yet) */}
               {!loading && !result && (
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-                  <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-6 sm:p-8 flex flex-col justify-between space-y-6">
+                <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-stretch">
+                  <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-4 sm:p-8 flex flex-col justify-between space-y-5 sm:space-y-6">
                     <div className="space-y-3">
                       <p className="text-xs font-semibold text-cyan-800">
                         {lang === 'ar'
@@ -956,7 +1006,7 @@ export default function App() {
                           : 'Multi-Layer Verification · Zero Guesswork'}
                       </p>
                       <h2
-                        className="text-xl sm:text-2xl font-bold text-slate-900 leading-snug"
+                        className="text-lg sm:text-2xl font-bold text-slate-900 leading-snug"
                         style={{ textWrap: 'balance' }}
                       >
                         {lang === 'ar'
@@ -1061,7 +1111,7 @@ export default function App() {
               {!loading && result && (
                 <div className="space-y-6">
                   {/* Company & Vessel Header Summary */}
-                  <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
+                  <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-5">
                     <div className="flex flex-wrap items-start justify-between gap-4">
                       <div className="space-y-1.5 min-w-0">
                         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
@@ -1098,17 +1148,17 @@ export default function App() {
                           )}
                         </div>
 
-                        <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
+                        <h2 className="text-lg sm:text-2xl font-bold text-slate-900">
                           {result.company.companyName}
                           {result.company.companyNameAr &&
                             result.company.companyNameAr !== result.company.companyName && (
-                              <span className="text-slate-500 font-medium text-lg ms-2">
+                              <span className="text-slate-500 font-medium text-base sm:text-lg ms-2">
                                 ({result.company.companyNameAr})
                               </span>
                             )}
                         </h2>
 
-                        <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 pt-1">
+                        <div className="flex flex-wrap items-center gap-3 sm:gap-4 text-xs text-slate-600 pt-1">
                           {result.company.officialWebsite && (
                             <a
                               href={
@@ -1137,11 +1187,11 @@ export default function App() {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
                         <button
                           type="button"
                           onClick={handleToggleSave}
-                          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                          className={`w-full sm:w-auto min-h-[42px] sm:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
                             isCurrentSaved
                               ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                               : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
@@ -1285,7 +1335,7 @@ export default function App() {
 
                   {/* Contacts & Email Verification Data Grid */}
                   <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                    <div className="p-5 border-b border-slate-200 space-y-4">
+                    <div className="p-4 sm:p-5 border-b border-slate-200 space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <h3 className="text-base font-semibold text-slate-900">
@@ -1295,7 +1345,7 @@ export default function App() {
                           </h3>
                           <p className="text-xs text-slate-500 mt-0.5">
                             {lang === 'ar'
-                              ? 'انقر على "تقرير السيرفر" أمام أي بريد للاطلاع على سجلات DNS/MX ونتيجة فحص الواقعية.'
+                              ? 'اضغط على "تقرير السيرفر" أمام أي بريد للاطلاع على سجلات DNS/MX ونتيجة فحص الواقعية.'
                               : 'Click Inspect on any row to view DNS MX records, SMTP checks, and citation evidence.'}
                           </p>
                         </div>
@@ -1311,14 +1361,14 @@ export default function App() {
                                 ? 'بحث في الأسماء أو الإيميلات...'
                                 : 'Filter contacts or emails...'
                             }
-                            className="w-full ps-8 pe-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-cyan-800"
+                            className="w-full min-h-[42px] sm:min-h-[34px] ps-8 pe-3 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-cyan-800"
                           />
                         </div>
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         {/* Verdict & Priority Filter Tabs */}
-                        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-md">
+                        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md max-w-full overflow-x-auto no-scrollbar">
                           {(
                             [
                               { id: 'all', ar: 'الكل', en: 'All' },
@@ -1331,7 +1381,7 @@ export default function App() {
                               key={tab.id}
                               type="button"
                               onClick={() => setVerdictFilter(tab.id)}
-                              className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                              className={`min-h-[36px] sm:min-h-[28px] px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                                 verdictFilter === tab.id
                                   ? 'bg-white text-slate-900 shadow-xs'
                                   : 'text-slate-600 hover:text-slate-900'
@@ -1343,14 +1393,14 @@ export default function App() {
                         </div>
 
                         {/* Department Filter */}
-                        <div className="flex items-center gap-2">
-                          <label className="text-xs text-slate-500">
+                        <div className="flex items-center gap-2 w-full sm:w-auto">
+                          <label className="text-xs text-slate-500 shrink-0">
                             {lang === 'ar' ? 'القسم:' : 'Dept:'}
                           </label>
                           <select
                             value={deptFilter}
                             onChange={(e) => setDeptFilter(e.target.value as DepartmentFilter)}
-                            className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-cyan-800"
+                            className="flex-1 sm:flex-initial min-h-[40px] sm:min-h-[32px] px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-cyan-800"
                           >
                             {(Object.keys(DEPT_LABELS) as DepartmentFilter[]).map((key) => (
                               <option key={key} value={key}>
@@ -1369,8 +1419,123 @@ export default function App() {
                           : 'No contacts match the current filters.'}
                       </div>
                     ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-sm">
+                      <>
+                        {/* Mobile Contact Card List */}
+                        <div className="md:hidden divide-y divide-slate-200">
+                          {filteredContacts.map((contact) => {
+                            const deptLabel =
+                              DEPT_LABELS[contact.department]?.[lang] ?? contact.department;
+                            return (
+                              <div key={contact.id} className="p-4 space-y-3">
+                                <div className="flex flex-wrap items-start justify-between gap-2">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="font-semibold text-sm text-slate-900 leading-snug">
+                                      {lang === 'ar' && contact.nameAr
+                                        ? `${contact.name} · ${contact.nameAr}`
+                                        : contact.name}
+                                    </div>
+                                    <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                      <span>
+                                        {lang === 'ar' && contact.roleAr
+                                          ? contact.roleAr
+                                          : contact.role}
+                                      </span>
+                                      <span aria-hidden="true">·</span>
+                                      <span>{deptLabel}</span>
+                                    </div>
+                                  </div>
+                                  <VerificationStatus
+                                    verdict={contact.verification?.verdict}
+                                    hasEmail={Boolean(contact.email)}
+                                    lang={lang}
+                                  />
+                                </div>
+
+                                {contact.email ? (
+                                  <div
+                                    className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-md ps-3 pe-1.5 py-1.5"
+                                    dir="ltr"
+                                  >
+                                    <span className="font-mono text-xs font-medium text-slate-900 break-all">
+                                      {contact.email}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyEmail(contact.email!)}
+                                      className="min-w-[40px] min-h-[40px] inline-flex items-center justify-center text-slate-500 hover:text-slate-900 bg-white border border-slate-200 rounded transition-colors shrink-0"
+                                      title={lang === 'ar' ? 'نسخ البريد' : 'Copy email'}
+                                      aria-label={lang === 'ar' ? 'نسخ البريد' : 'Copy email'}
+                                    >
+                                      {copiedEmail === contact.email ? (
+                                        <Check className="w-4 h-4 text-emerald-600" />
+                                      ) : (
+                                        <Copy className="w-4 h-4" />
+                                      )}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="text-xs text-slate-400 bg-slate-50 border border-slate-200 rounded-md px-3 py-2">
+                                    {lang === 'ar'
+                                      ? 'غير منشور علناً (حماية الخصوصية)'
+                                      : 'Not publicly published'}
+                                  </div>
+                                )}
+
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+                                    {contact.phone && (
+                                      <span className="font-mono tabular-nums" dir="ltr">
+                                        {contact.phone}
+                                      </span>
+                                    )}
+                                    {contact.sourceUrl && (
+                                      <a
+                                        href={contact.sourceUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 text-cyan-800 hover:underline whitespace-nowrap py-1"
+                                      >
+                                        <span>{lang === 'ar' ? 'المصدر' : 'Source'}</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                    {contact.linkedinOrProfileUrl && (
+                                      <a
+                                        href={contact.linkedinOrProfileUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap py-1"
+                                      >
+                                        <span>Profile</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    )}
+                                    {!contact.sourceUrl &&
+                                      !contact.linkedinOrProfileUrl &&
+                                      !contact.phone &&
+                                      contact.sourceNote && (
+                                        <span className="text-slate-400">{contact.sourceNote}</span>
+                                      )}
+                                  </div>
+
+                                  {contact.verification && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setInspectedContact(contact)}
+                                      className="min-h-[40px] px-3.5 py-2 text-xs font-medium text-cyan-900 bg-cyan-50 border border-cyan-200 hover:bg-cyan-100 rounded-md transition-colors whitespace-nowrap"
+                                    >
+                                      {lang === 'ar' ? 'تقرير السيرفر' : 'Inspect'}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Desktop Table */}
+                        <div className="hidden md:block overflow-x-auto">
+                          <table className="w-full text-sm">
                           <thead>
                             <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 text-start">
                               <th className="py-3 px-4 text-start">
@@ -1512,12 +1677,13 @@ export default function App() {
                           </tbody>
                         </table>
                       </div>
+                      </>
                     )}
                   </section>
 
                   {/* Grounding Citations & Crawled Pages */}
                   {(result.groundingSources.length > 0 || result.crawledPages.length > 0) && (
-                    <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+                    <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-4">
                       <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                         <ShieldCheck className="w-4 h-4 text-cyan-800" />
                         <span>
@@ -1535,7 +1701,7 @@ export default function App() {
                               href={src.url}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded hover:border-cyan-800/40 hover:bg-slate-100/70 transition-colors"
+                              className="min-h-[42px] flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded hover:border-cyan-800/40 hover:bg-slate-100/70 transition-colors"
                             >
                               <span className="truncate text-slate-700 font-medium">
                                 <span className="text-slate-400 tabular-nums me-1.5">
@@ -1554,7 +1720,7 @@ export default function App() {
                           <span className="font-semibold text-slate-700">
                             {lang === 'ar' ? 'الصفحات الرسمية المفحوصة مباشرة: ' : 'Directly Crawled Pages: '}
                           </span>
-                          <span className="font-mono" dir="ltr">
+                          <span className="font-mono break-all" dir="ltr">
                             {result.crawledPages.join(' · ')}
                           </span>
                         </div>
@@ -1567,7 +1733,7 @@ export default function App() {
               {/* Verification Methodology Section */}
               <section
                 id="verification-methodology"
-                className="bg-white border border-slate-200 rounded-lg p-6 space-y-3"
+                className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-3"
               >
                 <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                   <Info className="w-4 h-4 text-cyan-800" />
@@ -1585,8 +1751,71 @@ export default function App() {
               </section>
             </>
           )}
+
+          {/* Private Supervision Footer */}
+          <footer className="border-t border-slate-200 pt-4 pb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+            <span>
+              {lang === 'ar'
+                ? 'منصة خاصة تحت إشراف شركة ليوبارد مارين'
+                : 'Private Platform · Supervised by Leopard Marine'}
+            </span>
+            <span className="text-slate-400">
+              {lang === 'ar' ? 'الاستخبارات البحرية والتحقق من البريد' : 'Maritime Fleet & Email Intelligence'}
+            </span>
+          </footer>
         </main>
       </div>
+
+      {/* Dedicated Mobile Bottom Tab Bar (56px height, total mobile fixed chrome <= 15%) */}
+      <nav
+        aria-label={lang === 'ar' ? 'التنقل السريع للموبايل' : 'Mobile Navigation'}
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 pb-safe"
+      >
+        <div className="grid grid-cols-4 h-14">
+          <MobileTabButton
+            active={view === 'discover'}
+            icon={<Ship className="w-4 h-4 shrink-0" />}
+            label={lang === 'ar' ? 'بحث' : 'Search'}
+            onClick={() => {
+              setView('discover');
+              setMobileMenuOpen(false);
+            }}
+          />
+          <MobileTabButton
+            active={view === 'verify'}
+            icon={<MailCheck className="w-4 h-4 shrink-0" />}
+            label={lang === 'ar' ? 'فحص' : 'Verify'}
+            onClick={() => {
+              setView('verify');
+              setMobileMenuOpen(false);
+            }}
+          />
+          <MobileTabButton
+            active={view === 'directory'}
+            icon={<Bookmark className="w-4 h-4 shrink-0" />}
+            label={
+              savedEntries.length > 0
+                ? `${lang === 'ar' ? 'السجل' : 'Saved'} (${savedEntries.length})`
+                : lang === 'ar'
+                  ? 'السجل'
+                  : 'Saved'
+            }
+            onClick={() => {
+              setView('directory');
+              setMobileMenuOpen(false);
+            }}
+          />
+          <MobileTabButton
+            active={view === 'owner'}
+            icon={<ShieldCheck className="w-4 h-4 shrink-0" />}
+            label={lang === 'ar' ? 'المالك' : 'Owner'}
+            onClick={() => {
+              setView('owner');
+              setMobileMenuOpen(false);
+            }}
+          />
+        </div>
+      </nav>
 
       <VerificationDetailModal
         verification={inspectedContact?.verification ?? null}
@@ -1596,6 +1825,31 @@ export default function App() {
         onClose={() => setInspectedContact(null)}
       />
     </div>
+  );
+}
+
+function MobileTabButton({
+  active,
+  icon,
+  label,
+  onClick,
+}: {
+  active: boolean;
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 px-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+        active ? 'text-cyan-900 font-semibold' : 'text-slate-500 hover:text-slate-900'
+      }`}
+    >
+      {icon}
+      <span className="truncate max-w-full tabular-nums">{label}</span>
+    </button>
   );
 }
 
@@ -1614,7 +1868,7 @@ function SidebarNavButton({
     <button
       type="button"
       onClick={onClick}
-      className={`w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+      className={`w-full min-h-[42px] lg:min-h-[34px] flex items-center gap-2.5 px-3 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
         active
           ? 'bg-cyan-900 text-white'
           : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
