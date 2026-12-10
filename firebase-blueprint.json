@@ -1,0 +1,75 @@
+{
+  "entities": {
+    "AppSettings": {
+      "title": "AppSettings",
+      "description": "Global site configuration, branding, and quick-search presets managed by site owners.",
+      "type": "object",
+      "properties": {
+        "siteNameAr": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "siteNameEn": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "heroTitleAr": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "heroTitleEn": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "heroSubtitleAr": { "type": "string", "maxLength": 400 },
+        "heroSubtitleEn": { "type": "string", "maxLength": 400 },
+        "presetQueries": { "type": "array", "maxLength": 12 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "siteNameAr",
+        "siteNameEn",
+        "heroTitleAr",
+        "heroTitleEn",
+        "presetQueries",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized owners and admins with management access over the site and directory.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["owner", "admin"] },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "role", "addedBy", "createdAt", "updatedAt"]
+    },
+    "DirectoryEntry": {
+      "title": "DirectoryEntry",
+      "description": "Saved or owner-managed maritime vessel/company intelligence record and verified contacts.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "officialDomain": { "type": "string", "maxLength": 160 },
+        "vesselName": { "type": "string", "maxLength": 160 },
+        "imoNumber": { "type": "string", "maxLength": 40 },
+        "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "queryType": { "type": "string", "enum": ["vessel", "company"] },
+        "result": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "companyName", "query", "queryType", "result", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/appSettings/main": {
+      "schema": { "$ref": "#/entities/AppSettings" },
+      "description": "Global site configuration and preset maritime queries controlled by Owners."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Owner and Admin access roster keyed by sanitized email slug."
+    },
+    "/directoryEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/DirectoryEntry" },
+      "description": "Saved maritime company/vessel records and verified contacts."
+    }
+  }
+}

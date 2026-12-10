@@ -1,0 +1,119 @@
+import type { EmailVerificationResult, MaritimeSearchResponse } from '../types/maritime';
+
+function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  const str = String(value ?? '');
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function exportMaritimeResultCsv(result: MaritimeSearchResponse) {
+  const headers = [
+    'Company',
+    'Vessel',
+    'IMO',
+    'Name',
+    'Role',
+    'Department',
+    'Email',
+    'Verdict',
+    'Mail Provider',
+    'MX Active',
+    'SPF',
+    'DMARC',
+    'Found On Official Site',
+    'Cited In Web Search',
+    'SMTP Status',
+    'Source URL',
+  ];
+
+  const rows = result.contacts.map((c) => [
+    result.company.companyName,
+    result.vessel?.vesselName ?? '',
+    result.vessel?.imoNumber ?? '',
+    c.name,
+    c.role,
+    c.department,
+    c.email ?? '',
+    c.verification?.verdict ?? (c.email ? 'unchecked' : 'no_public_email'),
+    c.verification?.mailProvider ?? '',
+    c.verification?.hasMxRecords ?? '',
+    c.verification?.hasSpf ?? '',
+    c.verification?.hasDmarc ?? '',
+    c.verification?.foundOnOfficialSite ?? '',
+    c.verification?.citedInWebSearch ?? '',
+    c.verification?.smtpStatus ?? '',
+    c.sourceUrl ?? '',
+  ]);
+
+  const csvContent =
+    '\uFEFF' +
+    [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
+
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  const safeName = result.company.companyName
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06FF]+/gi, '-')
+    .slice(0, 40);
+  link.href = url;
+  link.download = `marsa-${safeName || 'maritime'}-contacts.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}
+
+export function exportVerificationBatchCsv(results: EmailVerificationResult[]) {
+  const headers = [
+    'Email',
+    'Domain',
+    'Verdict',
+    'Syntax Valid',
+    'MX Active',
+    'Mail Provider',
+    'SPF',
+    'DMARC',
+    'SMTP Status',
+    'SMTP Message',
+    'Cited In Web Search',
+    'Role Based',
+    'Free Provider',
+    'Disposable',
+    'Summary',
+  ];
+
+  const rows = results.map((r) => [
+    r.email,
+    r.domain,
+    r.verdict,
+    r.syntaxValid,
+    r.hasMxRecords,
+    r.mailProvider,
+    r.hasSpf,
+    r.hasDmarc,
+    r.smtpStatus,
+    r.smtpMessage,
+    r.citedInWebSearch,
+    r.isRoleBased,
+    r.isFreeProvider,
+    r.isDisposable,
+    r.checksSummaryEn,
+  ]);
+
+  const csvContent =
+    '\uFEFF' +
+    [headers, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
+
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `marsa-email-verification-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+}

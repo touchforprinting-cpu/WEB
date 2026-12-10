@@ -1,0 +1,225 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function emailToDocId() {
+      return request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    function isBootstrappedOwner() {
+      return isVerifiedUser() &&
+        request.auth.token.email != null &&
+        (request.auth.token.email.lower() == 'kdoda151@gmail.com' ||
+         request.auth.token.email.lower() == 'touch.for.printing@gmail.com');
+    }
+
+    function hasAdminDoc() {
+      return isVerifiedUser() &&
+        request.auth.token.email != null &&
+        exists(/databases/$(database)/documents/admins/$(emailToDocId()));
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() ||
+        (hasAdminDoc() &&
+         get(/databases/$(database)/documents/admins/$(emailToDocId())).data.role == 'owner');
+    }
+
+    function isAdmin() {
+      return isOwner() || hasAdminDoc();
+    }
+
+    function isValidAppSettings(data) {
+      return data.keys().hasAll([
+          'siteNameAr',
+          'siteNameEn',
+          'heroTitleAr',
+          'heroTitleEn',
+          'presetQueries',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'siteNameAr',
+          'siteNameEn',
+          'heroTitleAr',
+          'heroTitleEn',
+          'heroSubtitleAr',
+          'heroSubtitleEn',
+          'presetQueries',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.siteNameAr is string && data.siteNameAr.size() >= 1 && data.siteNameAr.size() <= 100 &&
+        data.siteNameEn is string && data.siteNameEn.size() >= 1 && data.siteNameEn.size() <= 100 &&
+        data.heroTitleAr is string && data.heroTitleAr.size() >= 1 && data.heroTitleAr.size() <= 200 &&
+        data.heroTitleEn is string && data.heroTitleEn.size() >= 1 && data.heroTitleEn.size() <= 200 &&
+        (!('heroSubtitleAr' in data) || (data.heroSubtitleAr is string && data.heroSubtitleAr.size() <= 400)) &&
+        (!('heroSubtitleEn' in data) || (data.heroSubtitleEn is string && data.heroSubtitleEn.size() <= 400)) &&
+        data.presetQueries is list &&
+        data.presetQueries.size() <= 12 &&
+        (data.presetQueries.size() == 0 || data.presetQueries[0] is string) &&
+        data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminMember(data) {
+      return data.keys().hasAll(['email', 'role', 'addedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'role', 'displayName', 'addedBy', 'createdAt', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.role is string && (data.role == 'owner' || data.role == 'admin') &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+        data.addedBy is string && data.addedBy.size() >= 1 && data.addedBy.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDirectoryEntry(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'companyName',
+          'query',
+          'queryType',
+          'result',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'companyName',
+          'officialDomain',
+          'vesselName',
+          'imoNumber',
+          'query',
+          'queryType',
+          'result',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+        data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200 &&
+        (!('officialDomain' in data) || (data.officialDomain is string && data.officialDomain.size() <= 160)) &&
+        (!('vesselName' in data) || (data.vesselName is string && data.vesselName.size() <= 160)) &&
+        (!('imoNumber' in data) || (data.imoNumber is string && data.imoNumber.size() <= 40)) &&
+        data.query is string && data.query.size() >= 1 && data.query.size() <= 200 &&
+        data.queryType is string && (data.queryType == 'vessel' || data.queryType == 'company') &&
+        data.result is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Public startup connectivity sentinel (non-sensitive)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    // Site configuration managed exclusively by Owners
+    match /appSettings/main {
+      allow get: if true;
+      allow list: if false;
+      allow create: if isOwner() &&
+        isValidAppSettings(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner() &&
+        isValidAppSettings(incoming()) &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'siteNameAr',
+          'siteNameEn',
+          'heroTitleAr',
+          'heroTitleEn',
+          'heroSubtitleAr',
+          'heroSubtitleEn',
+          'presetQueries',
+          'updatedBy',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Owner and Admin RBAC roster
+    match /admins/{adminId} {
+      allow get: if isAdmin() ||
+        (isVerifiedUser() && request.auth.token.email != null && adminId == emailToDocId());
+      allow list: if isOwner() || isAdmin();
+      allow create: if isOwner() &&
+        isValidId(adminId) &&
+        isValidAdminMember(incoming()) &&
+        incoming().addedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner() &&
+        isValidId(adminId) &&
+        isValidAdminMember(incoming()) &&
+        incoming().addedBy == existing().addedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'role',
+          'displayName',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner() && isValidId(adminId);
+    }
+
+    // Saved and Owner-managed maritime companies, vessels, and verified emails
+    match /directoryEntries/{entryId} {
+      allow get: if isOwner() || isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid);
+      allow list: if isOwner() || isAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(entryId) &&
+        isValidDirectoryEntry(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(entryId) &&
+        isValidDirectoryEntry(incoming()) &&
+        (isOwner() || isAdmin() || existing().ownerUid == request.auth.uid) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'companyName',
+          'officialDomain',
+          'vesselName',
+          'imoNumber',
+          'query',
+          'queryType',
+          'result',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() &&
+        isValidId(entryId) &&
+        (isOwner() || isAdmin() || existing().ownerUid == request.auth.uid);
+    }
+  }
+}

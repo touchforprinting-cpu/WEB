@@ -1,0 +1,6 @@
+{
+  "name": "Marsa Maritime Intel",
+  "description": "منصة متخصصة في البحث الذكي عن شركات الملاحة البحرية والسفن واكتشاف إيميلات الموظفين والمديرين والتحقق الفعلي من صحتها عبر السجلات الحية وخوادم البريد.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
