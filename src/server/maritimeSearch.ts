@@ -4,6 +4,7 @@ import type {
   GroundingSource,
   MaritimeContact,
   MaritimeSearchResponse,
+  VesselDetails,
 } from '../types/maritime.ts';
 import {
   type AiEngineId,
@@ -11,17 +12,95 @@ import {
 } from './aiProviders.ts';
 import {
   crawlCompanyWebsiteForEmails,
+  extractEmailsFromHtml,
   inspectDomainHealth,
   verifySingleEmail,
 } from './verifier.ts';
 
 let gemini4CooldownUntil = 0;
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+const AGGREGATOR_OR_NON_CORP_RE =
+  /equasis|marinetraffic|vesselfinder|magicport|shipnext|myshiptracking|fleetmon|balticshipping|maritime-database|shipspotting|vesseltracker|scheepvaartwest|trusteddocks|ship-technology|marinelink|maritime-executive|safety4sea|seanews|hellenicshippingnews|freightwaves|cargonews|portnews|linkedin|wikipedia|wikidata|wikimedia|gleif|bloomberg|reuters|tradewindsnews|lloydslist|seatrade-maritime|gcaptain|splash247|offshore-energy|rivieramm|marineinsight|google\.|youtube\.|facebook\.|instagram\.|twitter\.|x\.com|pinterest\.|bing\.|duckduckgo\.|yahoo\.|zoominfo|rocketreach|apollo\.io|lusha|signalhire|dnb\.com|opencorporates|craft\.co|hugedomains|godaddy|bbc\.|nytimes\.|forbes\.|ft\.com|wsj\.|archive\.org|doi\.org|tandfonline|sciencedirect|springer|wiley\.com|jstor\.org|ncbi\.nlm|researchgate|skyscanner|expedia|booking\.com|tripadvisor|amazon\.|ebay\.|alibaba|topazlabs|swolkov|imo\.im/i;
+
+function normalizeAscii(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+const GENERIC_COMPANY_TOKENS = new Set([
+  'the',
+  'and',
+  'for',
+  'shipping',
+  'maritime',
+  'marine',
+  'logistics',
+  'offshore',
+  'energy',
+  'company',
+  'group',
+  'international',
+  'global',
+  'world',
+  'services',
+  'service',
+  'solutions',
+  'limited',
+  'ltd',
+  'fze',
+  'fzco',
+  'llc',
+  'inc',
+  'corp',
+  'corporation',
+  'carriers',
+  'carrier',
+  'lines',
+  'line',
+  'mcv',
+  'ber',
+  'pte',
+  'gmbh',
+  'aps',
+  'srl',
+  'spa',
+  'official',
+  'website',
+  'imo',
+  'mmsi',
+]);
+
+function isDomainRelevantToHints(domain: string, hints: string[]): boolean {
+  const cleanDomain = domain.toLowerCase().replace(/^www\./, '');
+  const rootLabel = cleanDomain.split('.')[0];
+  if (rootLabel.length < 2) return false;
+
+  const tokens = new Set<string>();
+  for (const hint of hints) {
+    const ascii = normalizeAscii(hint).toLowerCase();
+    for (const part of ascii.split(/[^a-z0-9]+/)) {
+      if (part.length >= 3 && !/^\d+$/.test(part) && !GENERIC_COMPANY_TOKENS.has(part)) {
+        tokens.add(part);
+      }
+    }
+    if (/\bp\s*&\s*o\b|\bp\s+o\b/i.test(ascii)) {
+      tokens.add('pomaritime');
+      tokens.add('dpworld');
+    }
   }
+
+  if (tokens.size === 0) return true;
+  for (const t of tokens) {
+    if (cleanDomain.includes(t) || t.includes(rootLabel)) return true;
+  }
+  return false;
+}
+
+function getAiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -30,6 +109,18 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#0183;|&#183;/gi, '·')
+    .replace(/&#32;/gi, ' ');
 }
 
 function extractGroundingSources(response: unknown): GroundingSource[] {
@@ -75,6 +166,24 @@ function extractDomainFromUrl(url?: string | null): string | null {
   }
 }
 
+function isCorporateCandidateUrl(url?: string | null): boolean {
+  if (!url || !/^https?:\/\//i.test(url)) return false;
+  const domain = extractDomainFromUrl(url);
+  if (!domain) return false;
+  if (AGGREGATOR_OR_NON_CORP_RE.test(domain)) return false;
+  if (/\.(pdf|jpg|jpeg|png|svg|xml|zip)$/i.test(url)) return false;
+  return true;
+}
+
+function cleanCompanyLegalName(rawName: string): string {
+  return rawName
+    .replace(/&/g, ' ')
+    .replace(/\b(FZE|FZCO|LLC|LTD|LIMITED|MCV|INC|CORP|CORPORATION|GMBH|SA|AG|BV|NV|PLC|PTE|AS|APS|CO|BER|SP ZOO)\b/gi, ' ')
+    .replace(/[-,/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function detectWebsiteFromResearch(
   text: string,
   sources: GroundingSource[]
@@ -84,48 +193,135 @@ function detectWebsiteFromResearch(
   );
   if (explicitMatch?.[1]) {
     const raw = explicitMatch[1].trim();
-    if (
-      !/equasis|marinetraffic|vesselfinder|linkedin|wikipedia|bloomberg|facebook|unknown|none|n\/a/i.test(
-        raw
-      )
-    ) {
-      const domain = extractDomainFromUrl(raw);
+    const candidate = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+    if (isCorporateCandidateUrl(candidate) && !/unknown|none|n\/a/i.test(raw)) {
+      const domain = extractDomainFromUrl(candidate);
       if (domain) {
         return {
-          websiteUrl: /^https?:\/\//i.test(raw) ? raw : `https://${domain}`,
+          websiteUrl: candidate,
           domain,
         };
       }
     }
   }
 
-  const aggregators =
-    /equasis|marinetraffic|vesselfinder|myshiptracking|fleetmon|linkedin|wikipedia|wikidata|gleif|bloomberg|reuters|tradewindsnews|lloydslist|google\.|youtube\./i;
   for (const src of sources) {
-    const d = extractDomainFromUrl(src.url);
-    if (d && !aggregators.test(d)) {
-      return { websiteUrl: `https://${d}`, domain: d };
+    if (isCorporateCandidateUrl(src.url)) {
+      const d = extractDomainFromUrl(src.url);
+      if (d) {
+        return { websiteUrl: `https://${d}`, domain: d };
+      }
     }
   }
 
   return { websiteUrl: null, domain: null };
 }
 
+function decodeBingTargetUrl(rawHref: string): string | null {
+  const decodedHref = decodeHtmlEntities(rawHref);
+  if (!/^https?:\/\//i.test(decodedHref)) return null;
+  if (decodedHref.includes('bing.com/ck/a')) {
+    const uParam = decodedHref.match(/[?&]u=([^&]+)/)?.[1];
+    if (uParam && uParam.startsWith('a1')) {
+      try {
+        const b64 = uParam.slice(2).replace(/-/g, '+').replace(/_/g, '/');
+        const target = Buffer.from(b64, 'base64').toString('utf8');
+        if (/^https?:\/\//i.test(target)) return target;
+      } catch {
+        // ignore decode error
+      }
+    }
+    return null;
+  }
+  if (/^https?:\/\/r\.bing\.com\//i.test(decodedHref)) return null;
+  return decodedHref;
+}
+
+interface BingResultItem {
+  url: string;
+  title: string;
+  snippet: string;
+}
+
+async function fetchBingWebSearch(searchQuery: string): Promise<{
+  results: BingResultItem[];
+  emails: string[];
+  summary: string;
+}> {
+  try {
+    const sanitized = searchQuery.replace(/&/g, ' ').replace(/\s+/g, ' ').trim();
+    const url = `https://www.bing.com/search?q=${encodeURIComponent(sanitized)}`;
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(4200),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (!res.ok) return { results: [], emails: [], summary: '' };
+
+    const html = await res.text();
+    const results: BingResultItem[] = [];
+    const foundEmails = new Set<string>();
+
+    const blocks = [...html.matchAll(/<li class="b_algo"[\s\S]*?<\/li>/g)];
+    for (const blockMatch of blocks.slice(0, 8)) {
+      const block = blockMatch[0];
+      const hrefRaw = block.match(/<a[^>]+href="(https?:\/\/[^"]+)"/i)?.[1];
+      const targetUrl = hrefRaw ? decodeBingTargetUrl(hrefRaw) : null;
+      const titleRaw = block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i)?.[1] ?? '';
+      const title = decodeHtmlEntities(titleRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      const snippetRaw =
+        block.match(/<div class="b_caption"[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i)?.[1] ??
+        block.match(/<p[^>]*>([\s\S]*?)<\/p>/i)?.[1] ??
+        '';
+      const snippet = decodeHtmlEntities(
+        snippetRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+      );
+
+      for (const e of extractEmailsFromHtml(`${title} ${snippet}`)) {
+        foundEmails.add(e);
+      }
+
+      if (targetUrl && title) {
+        results.push({ url: targetUrl, title, snippet });
+      }
+    }
+
+    const summary = results
+      .map((r) => `- ${r.title} (${r.url})\n  ${r.snippet}`)
+      .join('\n');
+
+    return {
+      results,
+      emails: Array.from(foundEmails).filter(
+        (e) => !/bing\.com|microsoft\.com|msn\.com|live\.com/i.test(e)
+      ),
+      summary,
+    };
+  } catch {
+    return { results: [], emails: [], summary: '' };
+  }
+}
+
 async function fetchVesselFinderIntel(query: string): Promise<{
   summary: string;
   sources: GroundingSource[];
+  vesselFacts: Partial<VesselDetails>;
 }> {
+  const vesselFacts: Partial<VesselDetails> = {};
   try {
-    const cleanQ = query.replace(/^imo\s*/i, '').trim();
+    const cleanQ = normalizeAscii(query).replace(/^imo\s*/i, '').trim();
     const searchUrl = `https://www.vesselfinder.com/vessels?name=${encodeURIComponent(cleanQ)}`;
     const res = await fetch(searchUrl, {
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(4000),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       },
     });
-    if (!res.ok) return { summary: '', sources: [] };
+    if (!res.ok) return { summary: '', sources: [], vesselFacts };
     const html = await res.text();
     const detailMatches = [...html.matchAll(/href="(\/vessels\/details\/[0-9]+)"/g)].map(
       (m) => m[1]
@@ -134,38 +330,138 @@ async function fetchVesselFinderIntel(query: string): Promise<{
     const sources: GroundingSource[] = [{ title: `VesselFinder: ${query}`, url: searchUrl }];
 
     if (!uniquePath) {
-      return { summary: '', sources: [] };
+      return { summary: '', sources: [], vesselFacts };
     }
 
     const detailUrl = `https://www.vesselfinder.com${uniquePath}`;
     const detRes = await fetch(detailUrl, {
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(4000),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       },
     });
-    if (!detRes.ok) return { summary: '', sources };
+    if (!detRes.ok) return { summary: '', sources, vesselFacts };
 
     const detHtml = await detRes.text();
     sources.unshift({
       title: `VesselFinder Details (${uniquePath.split('/').pop()})`,
       url: detailUrl,
     });
-    const cleanText = detHtml
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
+    const cleanText = decodeHtmlEntities(
+      detHtml
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
+
+    const imo = cleanText.match(/IMO number\s+([0-9]{7})/i)?.[1];
+    const name = cleanText.match(/Vessel Name\s+([A-Z0-9\s-]{2,40}?)\s+Ship Type/i)?.[1]?.trim();
+    const type = cleanText.match(/Ship Type\s+([A-Za-z0-9\s/-]{2,40}?)\s+Flag/i)?.[1]?.trim();
+    const flag = cleanText.match(/Flag\s+([A-Za-z\s]{2,35}?)\s+Year of Build/i)?.[1]?.trim();
+    const buildYear = cleanText.match(/Year of Build\s+([0-9]{4})/i)?.[1];
+    const dwt = cleanText.match(/Deadweight \(t\)\s+([0-9,]+)/i)?.[1];
+    const mmsi = detHtml.match(/MMSI\s*[:<>/tdh\s"]*\b([0-9]{9})\b/i)?.[1];
+
+    if (name) vesselFacts.vesselName = name;
+    if (imo) vesselFacts.imoNumber = imo;
+    if (mmsi) vesselFacts.mmsi = mmsi;
+    if (type) vesselFacts.vesselType = type;
+    if (flag) vesselFacts.flag = flag;
+    if (buildYear) vesselFacts.buildYear = buildYear;
+    if (dwt) vesselFacts.dwt = `${dwt} t`;
 
     return {
       summary: `[VesselFinder Live Record: ${detailUrl}]\n${cleanText.slice(0, 2600)}`,
       sources,
+      vesselFacts,
     };
   } catch {
-    return { summary: '', sources: [] };
+    return { summary: '', sources: [], vesselFacts };
+  }
+}
+
+async function fetchMagicPortVesselIntel(
+  query: string,
+  imoHint?: string | null
+): Promise<{
+  summary: string;
+  vesselFacts: Partial<VesselDetails>;
+  source: GroundingSource | null;
+}> {
+  const vesselFacts: Partial<VesselDetails> = {};
+  try {
+    const searchTerm = (imoHint || normalizeAscii(query).replace(/^imo\s*/i, '')).trim();
+    const searchUrl = `https://magicport.ai/vessels?search=${encodeURIComponent(searchTerm)}`;
+    const searchRes = await fetch(searchUrl, {
+      signal: AbortSignal.timeout(4000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+    if (!searchRes.ok) return { summary: '', vesselFacts, source: null };
+    const searchHtml = await searchRes.text();
+    const linkMatches = [
+      ...searchHtml.matchAll(/href="(https:\/\/magicport\.ai\/vessels\/[^"]+)"/gi),
+    ]
+      .map((m) => m[1])
+      .filter((u) => u.includes('mmsi-') || u.includes('imo-'));
+
+    const magicPortUrl = linkMatches[0];
+    if (!magicPortUrl) return { summary: '', vesselFacts, source: null };
+
+    const res = await fetch(magicPortUrl, {
+      signal: AbortSignal.timeout(4000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+    if (!res.ok) return { summary: '', vesselFacts, source: null };
+    const html = await res.text();
+    const decoded = decodeHtmlEntities(html);
+
+    const ownerMatch = decoded.match(
+      /(?:^|[."]\s+)([A-Z0-9][A-Z0-9&,'()\/ -]{2,80}?)\s+is the registered owner of\s+([A-Z0-9 -]{2,50})/i
+    );
+    const commMatch = decoded.match(
+      /(?:^|[."]\s+)([A-Z0-9][A-Z0-9&,'()\/ -]{2,80}?)\s+is the commercial manager of\s+([A-Z0-9 -]{2,50})/i
+    );
+    const ismMatch = decoded.match(
+      /(?:^|[."]\s+)([A-Z0-9][A-Z0-9&,'()\/ -]{2,80}?)\s+is the ISM manager of\s+([A-Z0-9 -]{2,50})/i
+    );
+    const imoMatch = decoded.match(/\bIMO\s*([0-9]{7})\b/i);
+    const mmsiMatch = decoded.match(/\bMMSI\s*([0-9]{9})\b/i);
+    const titleName = decoded.match(/<title>([^<(]+)/i)?.[1]?.trim();
+
+    if (titleName) vesselFacts.vesselName = titleName;
+    if (imoMatch?.[1]) vesselFacts.imoNumber = imoMatch[1];
+    if (mmsiMatch?.[1]) vesselFacts.mmsi = mmsiMatch[1];
+    if (ownerMatch?.[1]) vesselFacts.registeredOwner = ownerMatch[1].trim();
+    if (commMatch?.[1]) vesselFacts.commercialOperator = commMatch[1].trim();
+    if (ismMatch?.[1]) vesselFacts.ismManager = ismMatch[1].trim();
+
+    const summaryLines = [
+      ownerMatch ? `Registered Owner: ${ownerMatch[1].trim()}` : '',
+      commMatch ? `Commercial Manager / Operator: ${commMatch[1].trim()}` : '',
+      ismMatch ? `ISM / Technical Manager: ${ismMatch[1].trim()}` : '',
+    ].filter(Boolean);
+
+    return {
+      summary: summaryLines.length
+        ? `[MagicPort Vessel Ownership Registry: ${magicPortUrl}]\n${summaryLines.join('\n')}`
+        : '',
+      vesselFacts,
+      source: {
+        title: `MagicPort Registry (${vesselFacts.vesselName || 'Vessel Ownership'})`,
+        url: magicPortUrl,
+      },
+    };
+  } catch {
+    return { summary: '', vesselFacts, source: null };
   }
 }
 
@@ -178,92 +474,131 @@ async function fetchWikipediaAndWikidataIntel(query: string): Promise<{
   let officialWebsite: string | null = null;
   const parts: string[] = [];
 
-  try {
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
-      query
-    )}&srlimit=2&format=json`;
+  const MARITIME_TEXT_RE =
+    /\b(shipping|maritime|ship|vessel|fleet|tanker|carrier|container|offshore|logistics|navigation|naval|freight|cargo|bulk)\b/i;
+
+  const queryWiki = async (term: string) => {
+    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+      term
+    )}&gsrlimit=4&prop=extracts|extlinks|pageprops&exintro=1&explaintext=1&ellimit=25&format=json`;
+
     const wikiRes = await fetch(wikiUrl, {
-      signal: AbortSignal.timeout(4000),
-      headers: { 'User-Agent': 'MarsaMaritimeIntel/1.0' },
+      signal: AbortSignal.timeout(3800),
+      headers: {
+        'User-Agent': 'MarsaMaritimeIntel/1.0 (https://marsa-maritime.vercel.app)',
+      },
     });
-    if (wikiRes.ok) {
-      const wikiJson = (await wikiRes.json()) as {
-        query?: { search?: Array<{ title: string; pageid: number; snippet: string }> };
+    if (!wikiRes.ok) return [];
+    const wikiJson = (await wikiRes.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            pageid: number;
+            title: string;
+            index?: number;
+            extract?: string;
+            extlinks?: Array<{ '*'?: string }>;
+            pageprops?: { wikibase_item?: string };
+          }
+        >;
       };
-      const top = wikiJson.query?.search?.[0];
-      if (top) {
-        const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(
-          top.title.replace(/ /g, '_')
-        )}`;
-        sources.push({ title: `Wikipedia: ${top.title}`, url: pageUrl });
-        const extractUrl = `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&pageids=${top.pageid}&format=json`;
-        const extRes = await fetch(extractUrl, {
-          signal: AbortSignal.timeout(4000),
-          headers: { 'User-Agent': 'MarsaMaritimeIntel/1.0' },
-        });
-        if (extRes.ok) {
-          const extJson = (await extRes.json()) as {
-            query?: { pages?: Record<string, { extract?: string }> };
-          };
-          const extract = extJson.query?.pages?.[String(top.pageid)]?.extract ?? '';
-          if (extract) {
-            parts.push(`[Wikipedia: ${top.title}]\n${extract.slice(0, 1800)}`);
+    };
+    return Object.values(wikiJson.query?.pages ?? {}).sort(
+      (a, b) => (a.index ?? 99) - (b.index ?? 99)
+    );
+  };
+
+  try {
+    let pages = await queryWiki(query);
+    let top =
+      pages.find(
+        (p) =>
+          p.extract &&
+          MARITIME_TEXT_RE.test(`${p.title} ${p.extract}`) &&
+          !/disambiguation|surname|given name/i.test(p.extract)
+      ) ?? null;
+
+    if (!top) {
+      const shippingPages = await queryWiki(`${query} shipping company`);
+      top =
+        shippingPages.find(
+          (p) =>
+            p.extract &&
+            MARITIME_TEXT_RE.test(`${p.title} ${p.extract}`) &&
+            !/disambiguation|surname|given name/i.test(p.extract)
+        ) ??
+        shippingPages[0] ??
+        pages[0];
+    }
+
+    if (top?.title && !/may refer to:|surname|given name/i.test(top.extract || '')) {
+      const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(
+        top.title.replace(/ /g, '_')
+      )}`;
+      sources.push({ title: `Wikipedia: ${top.title}`, url: pageUrl });
+      if (top.extract) {
+        parts.push(`[Wikipedia: ${top.title}]\n${top.extract.slice(0, 1800)}`);
+      }
+
+      // Check Wikidata P856 first (authoritative official website property)
+      const qid = top.pageprops?.wikibase_item;
+      if (qid) {
+        try {
+          const wdRes = await fetch(
+            `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=claims|descriptions&languages=en&format=json`,
+            {
+              signal: AbortSignal.timeout(3200),
+              headers: {
+                'User-Agent': 'MarsaMaritimeIntel/1.0 (https://marsa-maritime.vercel.app)',
+              },
+            }
+          );
+          if (wdRes.ok) {
+            const wdJson = (await wdRes.json()) as {
+              entities?: Record<
+                string,
+                {
+                  descriptions?: { en?: { value?: string } };
+                  claims?: Record<
+                    string,
+                    Array<{ mainsnak?: { datavalue?: { value?: unknown } } }>
+                  >;
+                }
+              >;
+            };
+            const entity = wdJson.entities?.[qid];
+            const p856 = entity?.claims?.P856?.[0]?.mainsnak?.datavalue?.value;
+            if (typeof p856 === 'string' && isCorporateCandidateUrl(p856)) {
+              officialWebsite = p856;
+              sources.push({ title: `${top.title} Official Website`, url: p856 });
+            }
+            if (entity?.descriptions?.en?.value) {
+              parts.push(`[Wikidata ${qid}]: ${top.title} — ${entity.descriptions.en.value}`);
+            }
+          }
+        } catch {
+          // ignore Wikidata timeout
+        }
+      }
+
+      // Fallback to Wikipedia extlinks ONLY if domain clearly matches the company/page title
+      if (!officialWebsite && top.extlinks?.length) {
+        for (const link of top.extlinks) {
+          const u = link['*'];
+          if (!u || !isCorporateCandidateUrl(u)) continue;
+          const domain = extractDomainFromUrl(u);
+          if (!domain) continue;
+          if (isDomainRelevantToHints(domain, [top.title, query])) {
+            officialWebsite = `https://${domain}`;
+            sources.push({ title: `${top.title} Official Site`, url: officialWebsite });
+            break;
           }
         }
       }
     }
   } catch {
     // ignore Wikipedia timeout
-  }
-
-  try {
-    const wdSearchUrl = `https://www.wikidata.org/w/api.php?action=wbsearchentities&search=${encodeURIComponent(
-      query
-    )}&language=en&limit=2&format=json`;
-    const wdRes = await fetch(wdSearchUrl, {
-      signal: AbortSignal.timeout(4000),
-      headers: { 'User-Agent': 'MarsaMaritimeIntel/1.0' },
-    });
-    if (wdRes.ok) {
-      const wdJson = (await wdRes.json()) as {
-        search?: Array<{ id: string; label?: string; description?: string }>;
-      };
-      const entity = wdJson.search?.[0];
-      if (entity?.id) {
-        const entUrl = `https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${entity.id}&props=claims|descriptions&languages=en&format=json`;
-        const entRes = await fetch(entUrl, {
-          signal: AbortSignal.timeout(4000),
-          headers: { 'User-Agent': 'MarsaMaritimeIntel/1.0' },
-        });
-        if (entRes.ok) {
-          const entJson = (await entRes.json()) as {
-            entities?: Record<
-              string,
-              {
-                claims?: Record<
-                  string,
-                  Array<{ mainsnak?: { datavalue?: { value?: unknown } } }>
-                >;
-              }
-            >;
-          };
-          const claims = entJson.entities?.[entity.id]?.claims;
-          const p856 = claims?.P856?.[0]?.mainsnak?.datavalue?.value;
-          if (typeof p856 === 'string' && p856.startsWith('http')) {
-            officialWebsite = p856;
-            sources.push({
-              title: `${entity.label || query} Official Website`,
-              url: p856,
-            });
-          }
-          if (entity.description) {
-            parts.push(`[Wikidata ${entity.id}]: ${entity.label} — ${entity.description}`);
-          }
-        }
-      }
-    }
-  } catch {
-    // ignore Wikidata timeout
   }
 
   return {
@@ -276,13 +611,16 @@ async function fetchWikipediaAndWikidataIntel(query: string): Promise<{
 async function fetchGleifIntel(query: string): Promise<{
   summary: string;
   sources: GroundingSource[];
+  hqCity?: string;
+  country?: string;
+  legalName?: string;
 }> {
   try {
     const url = `https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]=${encodeURIComponent(
       query
-    )}&page[size]=2`;
+    )}&page[size]=6`;
     const res = await fetch(url, {
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(3500),
       headers: { Accept: 'application/vnd.api+json' },
     });
     if (!res.ok) return { summary: '', sources: [] };
@@ -297,7 +635,13 @@ async function fetchGleifIntel(query: string): Promise<{
         };
       }>;
     };
-    const rec = json.data?.[0];
+    const records = json.data ?? [];
+    const rec =
+      records.find((r) =>
+        /shipping|maritime|marine|transport|logistics|carriers|navigation|tanker|offshore|line|ltd|fze|aps|gmbh|inc|plc|llc|sa\b/i.test(
+          r.attributes?.entity?.legalName?.name ?? ''
+        )
+      ) ?? records[0];
     if (!rec?.attributes?.entity) return { summary: '', sources: [] };
     const ent = rec.attributes.entity;
     return {
@@ -312,6 +656,9 @@ async function fetchGleifIntel(query: string): Promise<{
           url: `https://search.gleif.org/#/record/${rec.id}`,
         },
       ],
+      hqCity: ent.headquartersAddress?.city,
+      country: ent.headquartersAddress?.country,
+      legalName: ent.legalName?.name,
     };
   } catch {
     return { summary: '', sources: [] };
@@ -346,10 +693,18 @@ Tasks:
 5. List any exact publicly observed emails AND the full names/titles of real Executive Management & Procurement leaders at the company.
 `.trim();
 
-  // Run live maritime registries + secondary configured AI engines (ChatGPT/Claude/DeepSeek) + Gemini IN PARALLEL
   const tryGemini4 = Date.now() >= gemini4CooldownUntil;
 
   const geminiPromise = (async () => {
+    if (!ai) {
+      return {
+        text: '',
+        sources: [] as GroundingSource[],
+        usedGrounding: false,
+        engineLabel: 'Live Maritime Registries',
+      };
+    }
+
     if (tryGemini4) {
       try {
         const res = await Promise.race([
@@ -362,7 +717,7 @@ Tasks:
             },
           }),
           new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Gemini 4 grounding timeout')), 5000)
+            setTimeout(() => reject(new Error('Gemini 4 grounding timeout')), 5500)
           ),
         ]);
         return {
@@ -372,29 +727,33 @@ Tasks:
           engineLabel: 'Gemini Search',
         };
       } catch {
-        gemini4CooldownUntil = Date.now() + 15 * 60 * 1000;
+        gemini4CooldownUntil = Date.now() + 2 * 60 * 1000;
       }
     }
 
-    const fallbackModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
-    for (const modelName of fallbackModels) {
-      try {
-        const res = await ai.models.generateContent({
-          model: modelName,
+    try {
+      const res = await Promise.race([
+        ai.models.generateContent({
+          model: 'gemini-3.5-flash-lite',
           contents: stage1Prompt,
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           },
-        });
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Gemini flash timeout')), 5000)
+        ),
+      ]);
+      if (res.text) {
         return {
-          text: res.text ?? '',
+          text: res.text,
           sources: [] as GroundingSource[],
           usedGrounding: false,
           engineLabel: 'Gemini AI',
         };
-      } catch {
-        await new Promise((r) => setTimeout(r, 700));
       }
+    } catch {
+      // Fall through gracefully to live maritime registries + Bing web search
     }
 
     return {
@@ -405,21 +764,100 @@ Tasks:
     };
   })();
 
-  const [geminiResult, secondaryResults, vfIntel, wikiIntel, gleifIntel] =
-    await Promise.all([
-      geminiPromise,
-      querySecondaryEngines(stage1Prompt, params.engines),
-      params.queryType === 'company'
-        ? Promise.resolve({ summary: '', sources: [] })
-        : fetchVesselFinderIntel(query),
-      fetchWikipediaAndWikidataIntel(query),
-      fetchGleifIntel(query),
-    ]);
+  // Phase 1A: Run Gemini, secondary AI, VesselFinder, MagicPort, Bing Web Search, Wikipedia/Wikidata, and GLEIF in parallel
+  const bingVesselOrCompanyPromise =
+    params.queryType === 'company'
+      ? fetchBingWebSearch(`${normalizeAscii(query)} shipping maritime official website email`)
+      : fetchBingWebSearch(`${normalizeAscii(query)} vessel owner manager`);
+
+  const bingCompanyExtraPromise =
+    params.queryType === 'vessel'
+      ? Promise.resolve({ results: [], emails: [], summary: '' })
+      : fetchBingWebSearch(`${normalizeAscii(query)} procurement chartering email contact`);
+
+  const [
+    geminiResult,
+    secondaryResults,
+    vfIntel,
+    magicPortIntel,
+    wikiIntelRaw,
+    gleifIntel,
+    bingPrimary,
+    bingExtra,
+  ] = await Promise.all([
+    geminiPromise,
+    querySecondaryEngines(stage1Prompt, params.engines),
+    params.queryType === 'company'
+      ? Promise.resolve({
+          summary: '',
+          sources: [] as GroundingSource[],
+          vesselFacts: {} as Partial<VesselDetails>,
+        })
+      : fetchVesselFinderIntel(query),
+    params.queryType === 'company'
+      ? Promise.resolve({
+          summary: '',
+          vesselFacts: {} as Partial<VesselDetails>,
+          source: null as GroundingSource | null,
+        })
+      : fetchMagicPortVesselIntel(query),
+    params.queryType === 'vessel'
+      ? Promise.resolve({
+          summary: '',
+          officialWebsite: null as string | null,
+          sources: [] as GroundingSource[],
+        })
+      : fetchWikipediaAndWikidataIntel(query),
+    fetchGleifIntel(query),
+    bingVesselOrCompanyPromise,
+    bingCompanyExtraPromise,
+  ]);
+
+  // Guard against unrelated Wikipedia matches when VesselFinder or MagicPort already confirmed this query is a vessel
+  const isConfirmedVessel = Boolean(
+    vfIntel.vesselFacts.imoNumber ||
+      magicPortIntel.vesselFacts.imoNumber ||
+      magicPortIntel.vesselFacts.registeredOwner ||
+      params.queryType === 'vessel'
+  );
+  const wikiIntel =
+    isConfirmedVessel &&
+    wikiIntelRaw.summary &&
+    !/ship|vessel|carrier|tanker|container|shipping|maritime|imo\s*[0-9]{7}/i.test(
+      wikiIntelRaw.summary
+    )
+      ? { summary: '', officialWebsite: null, sources: [] as GroundingSource[] }
+      : wikiIntelRaw;
 
   activeEngines.push(geminiResult.engineLabel);
+  if (bingPrimary.results.length > 0 || vfIntel.summary || magicPortIntel.summary) {
+    activeEngines.push('Live Web & Maritime Registries');
+  }
   for (const sec of secondaryResults) {
     activeEngines.push(sec.label);
   }
+
+  // Merge factual vessel metadata from VesselFinder + MagicPort
+  const mergedVesselFacts: Partial<VesselDetails> = {
+    vesselName:
+      vfIntel.vesselFacts.vesselName ||
+      magicPortIntel.vesselFacts.vesselName ||
+      undefined,
+    imoNumber: vfIntel.vesselFacts.imoNumber || magicPortIntel.vesselFacts.imoNumber,
+    mmsi: vfIntel.vesselFacts.mmsi || magicPortIntel.vesselFacts.mmsi,
+    flag: vfIntel.vesselFacts.flag || magicPortIntel.vesselFacts.flag,
+    vesselType: vfIntel.vesselFacts.vesselType || magicPortIntel.vesselFacts.vesselType,
+    buildYear: vfIntel.vesselFacts.buildYear || magicPortIntel.vesselFacts.buildYear,
+    dwt: vfIntel.vesselFacts.dwt || magicPortIntel.vesselFacts.dwt,
+    registeredOwner:
+      magicPortIntel.vesselFacts.registeredOwner ||
+      vfIntel.vesselFacts.registeredOwner,
+    ismManager:
+      magicPortIntel.vesselFacts.ismManager || vfIntel.vesselFacts.ismManager,
+    commercialOperator:
+      magicPortIntel.vesselFacts.commercialOperator ||
+      vfIntel.vesselFacts.commercialOperator,
+  };
 
   const combinedResearchText = [
     geminiResult.text,
@@ -432,43 +870,179 @@ Tasks:
   for (const s of [
     ...geminiResult.sources,
     ...vfIntel.sources,
+    ...(magicPortIntel.source ? [magicPortIntel.source] : []),
     ...wikiIntel.sources,
     ...gleifIntel.sources,
+    ...bingPrimary.results.slice(0, 4).map((r) => ({ title: r.title, url: r.url })),
+    ...bingExtra.results.slice(0, 3).map((r) => ({ title: r.title, url: r.url })),
   ]) {
     allSourcesMap.set(s.url, s);
   }
-  const groundingSources = Array.from(allSourcesMap.values()).slice(0, 20);
 
-  const detected = detectWebsiteFromResearch(combinedResearchText, groundingSources);
-  const resolvedWebsite = detected.websiteUrl || wikiIntel.officialWebsite;
-  const resolvedDomain =
+  const knownVesselCompanies = [
+    mergedVesselFacts.ismManager,
+    mergedVesselFacts.commercialOperator,
+    mergedVesselFacts.registeredOwner,
+  ].filter((v): v is string => Boolean(v));
+
+  const operatorHints =
+    knownVesselCompanies.length > 0 ? knownVesselCompanies : [query];
+
+  let detected = detectWebsiteFromResearch(
+    combinedResearchText,
+    Array.from(allSourcesMap.values())
+  );
+  if (
+    detected.domain &&
+    !geminiResult.usedGrounding &&
+    !isDomainRelevantToHints(detected.domain, operatorHints)
+  ) {
+    detected = { websiteUrl: null, domain: null };
+  }
+
+  let resolvedWebsite = detected.websiteUrl || wikiIntel.officialWebsite;
+  let resolvedDomain =
     detected.domain || extractDomainFromUrl(wikiIntel.officialWebsite);
 
-  // Step 2: Live official website HTML crawl + real DNS MX/SPF/DMARC lookup
-  const [crawlResult, domainHealth] = await Promise.all([
+  // Phase 1C: Vessel-to-Operator Official Website Bridge!
+  // Check both ISM Manager and Commercial Operator via Wikipedia/Wikidata + Bing so any subsidiary/acquisition resolves accurately
+  const primaryOperatorRaw =
+    mergedVesselFacts.ismManager ||
+    mergedVesselFacts.commercialOperator ||
+    mergedVesselFacts.registeredOwner ||
+    null;
+
+  const operatorCandidates = Array.from(
+    new Set(
+      [
+        mergedVesselFacts.ismManager,
+        mergedVesselFacts.commercialOperator,
+        mergedVesselFacts.registeredOwner,
+      ]
+        .filter((v): v is string => Boolean(v))
+        .map((v) => cleanCompanyLegalName(v))
+        .filter((v) => v.length >= 3)
+    )
+  ).slice(0, 2);
+
+  let operatorWikiIntel = { summary: '', officialWebsite: null as string | null, sources: [] as GroundingSource[] };
+  let operatorBing = { results: [] as BingResultItem[], emails: [] as string[], summary: '' };
+
+  if (!resolvedWebsite && operatorCandidates.length > 0) {
+    const lookups = await Promise.all(
+      operatorCandidates.map(async (cleanOp) => {
+        const [opWiki, opBing] = await Promise.all([
+          fetchWikipediaAndWikidataIntel(cleanOp),
+          fetchBingWebSearch(`${cleanOp} shipping maritime official website`),
+        ]);
+        return { cleanOp, opWiki, opBing };
+      })
+    );
+
+    for (const item of lookups) {
+      if (item.opWiki.summary) {
+        operatorWikiIntel.summary = [operatorWikiIntel.summary, item.opWiki.summary]
+          .filter(Boolean)
+          .join('\n\n');
+      }
+      operatorWikiIntel.sources.push(...item.opWiki.sources);
+      operatorBing.results.push(...item.opBing.results);
+      operatorBing.emails.push(...item.opBing.emails);
+      if (item.opBing.summary) {
+        operatorBing.summary = [operatorBing.summary, item.opBing.summary]
+          .filter(Boolean)
+          .join('\n');
+      }
+
+      for (const s of [
+        ...item.opWiki.sources,
+        ...item.opBing.results.slice(0, 4).map((r) => ({ title: r.title, url: r.url })),
+      ]) {
+        allSourcesMap.set(s.url, s);
+      }
+
+      if (!resolvedWebsite) {
+        const bingRelevant = item.opBing.results.find((r) => {
+          if (!isCorporateCandidateUrl(r.url)) return false;
+          const d = extractDomainFromUrl(r.url);
+          return d ? isDomainRelevantToHints(d, [item.cleanOp, ...operatorHints]) : false;
+        })?.url;
+
+        const opCandidate = item.opWiki.officialWebsite || bingRelevant || null;
+        if (opCandidate) {
+          operatorWikiIntel.officialWebsite = opCandidate;
+          resolvedWebsite = opCandidate;
+          resolvedDomain = extractDomainFromUrl(opCandidate);
+        }
+      }
+    }
+  }
+
+  // Step 2: Live official website HTML crawl + domain-level public email search + DNS MX/SPF/DMARC lookup
+  const [crawlResult, domainHealth, domainEmailSearch] = await Promise.all([
     resolvedWebsite
       ? crawlCompanyWebsiteForEmails(resolvedWebsite)
-      : Promise.resolve({ emails: [], crawledPages: [], pageTextHighlights: '' }),
+      : Promise.resolve({
+          emails: [],
+          crawledPages: [],
+          pageTextHighlights: '',
+          finalWebsiteUrl: null,
+          siteSummary: null,
+        }),
     resolvedDomain ? inspectDomainHealth(resolvedDomain) : Promise.resolve(null),
+    resolvedDomain
+      ? fetchBingWebSearch(`"@${resolvedDomain}" procurement OR chartering OR contact email`)
+      : Promise.resolve({ results: [], emails: [], summary: '' }),
   ]);
 
-  // Step 3: Structured Synthesis via fast reliable gemini-3.5-flash-lite (with fallback)
+  // Handle corporate domain redirects (e.g. pomaritime.com -> dpworld.com)
+  const redirectedDomain = extractDomainFromUrl(crawlResult.finalWebsiteUrl);
+  const effectiveWebsite = crawlResult.finalWebsiteUrl || resolvedWebsite;
+  const effectiveDomain =
+    (redirectedDomain && !AGGREGATOR_OR_NON_CORP_RE.test(redirectedDomain)
+      ? redirectedDomain
+      : resolvedDomain) || resolvedDomain;
+
+  const effectiveDomainHealth =
+    effectiveDomain && effectiveDomain !== resolvedDomain
+      ? await inspectDomainHealth(effectiveDomain)
+      : domainHealth;
+
+  const webObservedEmails = new Set<string>([
+    ...bingPrimary.emails,
+    ...bingExtra.emails,
+    ...operatorBing.emails,
+    ...domainEmailSearch.emails,
+  ]);
+  for (const s of domainEmailSearch.results.slice(0, 3)) {
+    allSourcesMap.set(s.url, { title: s.title, url: s.url });
+  }
+
+  const groundingSources = Array.from(allSourcesMap.values()).slice(0, 20);
+
+  // Step 3: Structured Synthesis via Gemini (gracefully falls back if Gemini is unavailable/503)
   const synthesisPrompt = `
 Synthesize all maritime intelligence below into clean, structured JSON.
 
 Target query: "${query}"
-Detected official website: "${resolvedWebsite || 'Unknown'}"
-Detected official domain: "${resolvedDomain || 'Unknown'}"
+Detected official website: "${effectiveWebsite || 'Unknown'}"
+Detected official domain: "${effectiveDomain || 'Unknown'}"
 
 === MULTI-ENGINE AI RESEARCH ===
-${combinedResearchText}
+${combinedResearchText || 'None (use live registries below)'}
 ${vfIntel.summary ? `\n=== VESSELFINDER LIVE RECORD ===\n${vfIntel.summary}` : ''}
+${magicPortIntel.summary ? `\n=== MAGICPORT OWNERSHIP REGISTRY ===\n${magicPortIntel.summary}` : ''}
 ${wikiIntel.summary ? `\n=== WIKIPEDIA / WIKIDATA ===\n${wikiIntel.summary}` : ''}
+${operatorWikiIntel.summary ? `\n=== OPERATOR WIKIPEDIA / WIKIDATA ===\n${operatorWikiIntel.summary}` : ''}
 ${gleifIntel.summary ? `\n=== GLEIF CORPORATE REGISTRY ===\n${gleifIntel.summary}` : ''}
+${bingPrimary.summary ? `\n=== LIVE WEB SEARCH SNIPPETS ===\n${bingPrimary.summary}` : ''}
+${operatorBing.summary ? `\n=== OPERATOR WEB SNIPPETS ===\n${operatorBing.summary}` : ''}
 
 === DIRECT LIVE WEBSITE CRAWL (Extracted directly from company HTML) ===
 Crawled pages: ${crawlResult.crawledPages.join(', ') || 'None'}
 Observed emails on site: ${crawlResult.emails.join(', ') || 'None'}
+Observed emails in live web snippets: ${Array.from(webObservedEmails).join(', ') || 'None'}
+Site summary: ${crawlResult.siteSummary || 'None'}
 Live page text (contact/team/leadership/about/procurement):
 ${crawlResult.pageTextHighlights || 'None'}
 
@@ -476,105 +1050,118 @@ ${crawlResult.pageTextHighlights || 'None'}
 ${groundingSources.map((s) => `- ${s.title}: ${s.url}`).join('\n')}
 
 CRITICAL RULES:
-1. Include ALL real emails observed in the Direct Live Website Crawl and research.
-2. Extract ALL named Executive Management & Procurement/Purchasing leaders mentioned in the Live Website Crawl text or research (e.g. CEO, CFO, President, Head of Procurement, Purchasing Manager, Technical Director, Fleet Manager, Chartering Manager).
-3. If an executive/manager's exact email was NOT observed verbatim on the website, set \`email: null\` and \`isInferredPattern: false\`, AND fill \`corporateEmailPattern\` (e.g. "first.last@${resolvedDomain || 'domain.com'}") so the verification engine can derive and check their corporate pattern separately!
+1. Include ALL real emails observed in the Direct Live Website Crawl and Live Web Snippets.
+2. Extract ALL named Executive Management & Procurement/Purchasing leaders mentioned in the Live Website Crawl text or research.
+3. If an executive/manager's exact email was NOT observed verbatim on the website, set \`email: null\` and \`isInferredPattern: false\`, AND fill \`corporateEmailPattern\` (e.g. "first.last@${effectiveDomain || 'domain.com'}") so the verification engine can derive and check their corporate pattern separately!
 4. Provide accurate Arabic translations alongside English maritime terms (\`overviewAr\`, \`overviewEn\`, \`roleAr\`, \`nameAr\`, \`companyNameAr\`).
 5. Classify every contact's \`department\` accurately: 'management' | 'chartering' | 'operations' | 'technical' | 'crewing' | 'procurement' | 'general'.
 `.trim();
 
-  const runSynthesis = (modelName: string) =>
-    ai.models.generateContent({
-      model: modelName,
-      contents: synthesisPrompt,
-      config: {
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            queryType: { type: Type.STRING, enum: ['vessel', 'company'] },
-            vessel: {
-              type: Type.OBJECT,
-              nullable: true,
-              properties: {
-                vesselName: { type: Type.STRING },
-                imoNumber: { type: Type.STRING, nullable: true },
-                mmsi: { type: Type.STRING, nullable: true },
-                flag: { type: Type.STRING, nullable: true },
-                vesselType: { type: Type.STRING, nullable: true },
-                buildYear: { type: Type.STRING, nullable: true },
-                dwt: { type: Type.STRING, nullable: true },
-                registeredOwner: { type: Type.STRING, nullable: true },
-                ismManager: { type: Type.STRING, nullable: true },
-                commercialOperator: { type: Type.STRING, nullable: true },
+  const runSynthesis = (modelName: string, level: ThinkingLevel) => {
+    if (!ai) return Promise.reject(new Error('No AI client'));
+    return Promise.race([
+      ai.models.generateContent({
+        model: modelName,
+        contents: synthesisPrompt,
+        config: {
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: level },
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              queryType: { type: Type.STRING, enum: ['vessel', 'company'] },
+              vessel: {
+                type: Type.OBJECT,
+                nullable: true,
+                properties: {
+                  vesselName: { type: Type.STRING },
+                  imoNumber: { type: Type.STRING, nullable: true },
+                  mmsi: { type: Type.STRING, nullable: true },
+                  flag: { type: Type.STRING, nullable: true },
+                  vesselType: { type: Type.STRING, nullable: true },
+                  buildYear: { type: Type.STRING, nullable: true },
+                  dwt: { type: Type.STRING, nullable: true },
+                  registeredOwner: { type: Type.STRING, nullable: true },
+                  ismManager: { type: Type.STRING, nullable: true },
+                  commercialOperator: { type: Type.STRING, nullable: true },
+                },
+                required: ['vesselName'],
               },
-              required: ['vesselName'],
-            },
-            company: {
-              type: Type.OBJECT,
-              properties: {
-                companyName: { type: Type.STRING },
-                companyNameAr: { type: Type.STRING, nullable: true },
-                officialWebsite: { type: Type.STRING, nullable: true },
-                officialDomain: { type: Type.STRING, nullable: true },
-                headquarters: { type: Type.STRING, nullable: true },
-                country: { type: Type.STRING, nullable: true },
-                fleetSummary: { type: Type.STRING, nullable: true },
-                maritimeSector: { type: Type.STRING, nullable: true },
-                corporateEmailPattern: { type: Type.STRING, nullable: true },
-                overviewAr: { type: Type.STRING, nullable: true },
-                overviewEn: { type: Type.STRING, nullable: true },
-              },
-              required: ['companyName'],
-            },
-            contacts: {
-              type: Type.ARRAY,
-              items: {
+              company: {
                 type: Type.OBJECT,
                 properties: {
-                  name: { type: Type.STRING },
-                  nameAr: { type: Type.STRING, nullable: true },
-                  role: { type: Type.STRING },
-                  roleAr: { type: Type.STRING, nullable: true },
-                  department: {
-                    type: Type.STRING,
-                    enum: [
-                      'management',
-                      'chartering',
-                      'operations',
-                      'technical',
-                      'crewing',
-                      'procurement',
-                      'general',
-                    ],
-                  },
-                  email: { type: Type.STRING, nullable: true },
-                  isInferredPattern: { type: Type.BOOLEAN },
-                  phone: { type: Type.STRING, nullable: true },
-                  linkedinOrProfileUrl: { type: Type.STRING, nullable: true },
-                  sourceUrl: { type: Type.STRING, nullable: true },
-                  sourceNote: { type: Type.STRING, nullable: true },
+                  companyName: { type: Type.STRING },
+                  companyNameAr: { type: Type.STRING, nullable: true },
+                  officialWebsite: { type: Type.STRING, nullable: true },
+                  officialDomain: { type: Type.STRING, nullable: true },
+                  headquarters: { type: Type.STRING, nullable: true },
+                  country: { type: Type.STRING, nullable: true },
+                  fleetSummary: { type: Type.STRING, nullable: true },
+                  maritimeSector: { type: Type.STRING, nullable: true },
+                  corporateEmailPattern: { type: Type.STRING, nullable: true },
+                  overviewAr: { type: Type.STRING, nullable: true },
+                  overviewEn: { type: Type.STRING, nullable: true },
                 },
-                required: ['name', 'role', 'department', 'isInferredPattern'],
+                required: ['companyName'],
+              },
+              contacts: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    nameAr: { type: Type.STRING, nullable: true },
+                    role: { type: Type.STRING },
+                    roleAr: { type: Type.STRING, nullable: true },
+                    department: {
+                      type: Type.STRING,
+                      enum: [
+                        'management',
+                        'chartering',
+                        'operations',
+                        'technical',
+                        'crewing',
+                        'procurement',
+                        'general',
+                      ],
+                    },
+                    email: { type: Type.STRING, nullable: true },
+                    isInferredPattern: { type: Type.BOOLEAN },
+                    phone: { type: Type.STRING, nullable: true },
+                    linkedinOrProfileUrl: { type: Type.STRING, nullable: true },
+                    sourceUrl: { type: Type.STRING, nullable: true },
+                    sourceNote: { type: Type.STRING, nullable: true },
+                  },
+                  required: ['name', 'role', 'department', 'isInferredPattern'],
+                },
               },
             },
+            required: ['queryType', 'company', 'contacts'],
           },
-          required: ['queryType', 'company', 'contacts'],
         },
-      },
-    });
+      }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Synthesis timeout')), 6500)
+      ),
+    ]);
+  };
 
   let synthesisText = '{}';
-  for (const modelName of ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']) {
-    try {
-      const res = await runSynthesis(modelName);
-      if (res.text) {
-        synthesisText = res.text;
-        break;
+  if (ai) {
+    const synthesisAttempts: Array<{ model: string; level: ThinkingLevel }> = [
+      { model: 'gemini-3.5-flash-lite', level: ThinkingLevel.MINIMAL },
+      { model: 'gemini-4-hydrogen', level: ThinkingLevel.LOW },
+    ];
+    for (const attempt of synthesisAttempts) {
+      try {
+        const res = await runSynthesis(attempt.model, attempt.level);
+        if (res.text && res.text.trim().length > 2) {
+          synthesisText = res.text;
+          break;
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, 400));
       }
-    } catch {
-      await new Promise((r) => setTimeout(r, 700));
     }
   }
 
@@ -590,19 +1177,128 @@ CRITICAL RULES:
     parsed = {};
   }
 
-  const rawContacts = parsed.contacts ?? [];
-  const crawlEmailSet = new Set(crawlResult.emails.map((e) => e.toLowerCase()));
-  const searchCorpusLower = `${combinedResearchText}\n${crawlResult.pageTextHighlights}`.toLowerCase();
+  // Merge authoritative live registry vessel facts into parsed.vessel (or construct from live data)
+  const hasAnyVesselFacts = Boolean(
+    mergedVesselFacts.imoNumber ||
+      mergedVesselFacts.mmsi ||
+      mergedVesselFacts.registeredOwner ||
+      mergedVesselFacts.ismManager ||
+      mergedVesselFacts.commercialOperator ||
+      params.queryType === 'vessel'
+  );
 
-  const finalOfficialDomain =
+  if (parsed.vessel || hasAnyVesselFacts) {
+    parsed.vessel = {
+      vesselName:
+        parsed.vessel?.vesselName ||
+        mergedVesselFacts.vesselName ||
+        query,
+      imoNumber: parsed.vessel?.imoNumber || mergedVesselFacts.imoNumber || null,
+      mmsi: parsed.vessel?.mmsi || mergedVesselFacts.mmsi || null,
+      flag: parsed.vessel?.flag || mergedVesselFacts.flag || null,
+      vesselType: parsed.vessel?.vesselType || mergedVesselFacts.vesselType || null,
+      buildYear: parsed.vessel?.buildYear || mergedVesselFacts.buildYear || null,
+      dwt: parsed.vessel?.dwt || mergedVesselFacts.dwt || null,
+      registeredOwner:
+        parsed.vessel?.registeredOwner || mergedVesselFacts.registeredOwner || null,
+      ismManager: parsed.vessel?.ismManager || mergedVesselFacts.ismManager || null,
+      commercialOperator:
+        parsed.vessel?.commercialOperator ||
+        mergedVesselFacts.commercialOperator ||
+        null,
+    };
+  }
+
+  // Rich Deterministic Fallback if Gemini JSON Synthesis failed OR omitted key overview fields
+  if (!parsed.company?.companyName) {
+    const inferredCompanyName =
+      primaryOperatorRaw ||
+      gleifIntel.legalName ||
+      (effectiveDomain ? effectiveDomain.split('.')[0].toUpperCase() : query);
+
+    parsed.queryType = parsed.vessel ? 'vessel' : 'company';
+    parsed.company = {
+      companyName: inferredCompanyName,
+      officialWebsite: effectiveWebsite,
+      officialDomain: effectiveDomain,
+      headquarters: gleifIntel.hqCity || null,
+      country: gleifIntel.country || null,
+      maritimeSector: parsed.vessel?.vesselType || 'Maritime Shipping & Fleet Operations',
+    };
+  }
+
+  if (!parsed.company.overviewEn) {
+    const wikiExtractEn =
+      operatorWikiIntel.summary ||
+      wikiIntel.summary ||
+      crawlResult.siteSummary ||
+      bingPrimary.results[0]?.snippet ||
+      '';
+    const cleanOverviewEn = wikiExtractEn
+      .replace(/\[[^\]]+\]\s*/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 460);
+    parsed.company.overviewEn = cleanOverviewEn || null;
+  }
+
+  if (!parsed.company.overviewAr) {
+    const vesselSummaryAr = parsed.vessel
+      ? `سفينة ${parsed.vessel.vesselName}${
+          parsed.vessel.imoNumber ? ` (IMO ${parsed.vessel.imoNumber})` : ''
+        }${parsed.vessel.vesselType ? ` من نوع ${parsed.vessel.vesselType}` : ''}${
+          parsed.vessel.flag ? ` ترفع علم ${parsed.vessel.flag}` : ''
+        }${parsed.company.companyName ? `، وترتبط تشغيلها وإدارتها بشركة ${parsed.company.companyName}` : ''}. `
+      : `${parsed.company.companyName} — شركة عاملة في قطاع الملاحة والخدمات البحرية. `;
+
+    const domainHintAr =
+      extractDomainFromUrl(parsed.company.officialDomain) || effectiveDomain;
+    const siteNoteAr = domainHintAr
+      ? `تم مطابقة النطاق الرسمي (${domainHintAr}) وفحص خوادم البريد واستخراج عناوين التواصل المباشرة من الموقع والسجلات البحرية.`
+      : `تم استخلاص البيانات من السجلات البحرية المباشرة ونتائج البحث الموثقة.`;
+    parsed.company.overviewAr = `${vesselSummaryAr}${siteNoteAr}`;
+  }
+
+  const rawContacts = parsed.contacts ?? [];
+  const searchCorpusLower = `${combinedResearchText}\n${crawlResult.pageTextHighlights}\n${bingPrimary.summary}\n${bingExtra.summary}\n${domainEmailSearch.summary}`.toLowerCase();
+
+  const synthesizedDomain =
     extractDomainFromUrl(parsed.company?.officialDomain) ||
-    extractDomainFromUrl(parsed.company?.officialWebsite) ||
-    resolvedDomain;
+    extractDomainFromUrl(parsed.company?.officialWebsite);
+  const finalOfficialDomain =
+    (synthesizedDomain && !AGGREGATOR_OR_NON_CORP_RE.test(synthesizedDomain)
+      ? synthesizedDomain
+      : null) || effectiveDomain;
+
+  let activeCrawlResult = crawlResult;
+  let finalWebsiteAligned = effectiveWebsite;
+  if (
+    finalOfficialDomain &&
+    finalOfficialDomain !== effectiveDomain &&
+    !AGGREGATOR_OR_NON_CORP_RE.test(finalOfficialDomain)
+  ) {
+    finalWebsiteAligned = `https://www.${finalOfficialDomain}`;
+    const [reCrawl, reBing] = await Promise.all([
+      crawlCompanyWebsiteForEmails(finalWebsiteAligned),
+      fetchBingWebSearch(`"@${finalOfficialDomain}" procurement OR chartering OR contact email`),
+    ]);
+    if (reCrawl.emails.length > 0 || reCrawl.crawledPages.length > 0) {
+      activeCrawlResult = reCrawl;
+      if (reCrawl.finalWebsiteUrl) {
+        finalWebsiteAligned = reCrawl.finalWebsiteUrl;
+      }
+    }
+    for (const e of reBing.emails) {
+      webObservedEmails.add(e);
+    }
+  }
+
+  const crawlEmailSet = new Set(activeCrawlResult.emails.map((e) => e.toLowerCase()));
 
   const finalDomainHealth =
-    finalOfficialDomain && finalOfficialDomain !== resolvedDomain
+    finalOfficialDomain && finalOfficialDomain !== effectiveDomain
       ? await inspectDomainHealth(finalOfficialDomain)
-      : domainHealth;
+      : effectiveDomainHealth;
 
   const existingEmailSet = new Set(
     rawContacts
@@ -610,32 +1306,61 @@ CRITICAL RULES:
       .filter((e): e is string => Boolean(e))
   );
 
-  for (const crawledEmail of crawlResult.emails) {
+  const classifyEmailDept = (local: string): MaritimeContact['department'] => {
+    if (/charter|commerc|fixture/i.test(local)) return 'chartering';
+    if (/ops|operat|voyage|port/i.test(local)) return 'operations';
+    if (/tech|fleet|super|safety|hseq|vet/i.test(local)) return 'technical';
+    if (/crew|manning|hr|recruit|cadet/i.test(local)) return 'crewing';
+    if (/purchas|procure|supply|spare|bunker|vendor|psm/i.test(local)) return 'procurement';
+    if (/exec|ceo|director|manage|board|presid/i.test(local)) return 'management';
+    return 'general';
+  };
+
+  // Add all directly crawled emails from official website HTML
+  for (const crawledEmail of activeCrawlResult.emails) {
     if (!existingEmailSet.has(crawledEmail)) {
       const local = crawledEmail.split('@')[0];
-      let dept: MaritimeContact['department'] = 'general';
-      if (/charter|commerc|fixture/i.test(local)) dept = 'chartering';
-      else if (/ops|operat|voyage|port/i.test(local)) dept = 'operations';
-      else if (/tech|fleet|super|safety|hseq|vet/i.test(local)) dept = 'technical';
-      else if (/crew|manning|hr|recruit|cadet/i.test(local)) dept = 'crewing';
-      else if (/purchas|procure|supply|spare|bunker|vendor/i.test(local)) dept = 'procurement';
-
       rawContacts.push({
         name: `${local}@`,
         nameAr: `مكتب ${local}`,
         role: `Published Company Desk (${local})`,
-        roleAr: `بريد قسم منشور على الموقع الرسمي (${local})`,
-        department: dept,
+        roleAr: `بريد منشور مباشرة على الموقع الرسمي (${local})`,
+        department: classifyEmailDept(local),
         email: crawledEmail,
         isInferredPattern: false,
-        sourceUrl: parsed.company?.officialWebsite ?? resolvedWebsite,
+        sourceUrl: finalWebsiteAligned ?? parsed.company?.officialWebsite ?? resolvedWebsite,
         sourceNote: 'Extracted directly from live company website HTML',
       });
       existingEmailSet.add(crawledEmail);
     }
   }
 
-  // Enrich Management & Procurement contacts with corporate pattern emails when the domain has verified active MX
+  // Add any real emails observed in live Bing/public search snippets matching the target domain
+  for (const webEmail of webObservedEmails) {
+    const emailDomain = webEmail.split('@')[1] ?? '';
+    const matchesCorp =
+      finalOfficialDomain &&
+      (emailDomain === finalOfficialDomain ||
+        emailDomain.endsWith(`.${finalOfficialDomain}`) ||
+        (resolvedDomain && emailDomain === resolvedDomain));
+    if (matchesCorp && !existingEmailSet.has(webEmail)) {
+      const local = webEmail.split('@')[0];
+      rawContacts.push({
+        name: `${local}@`,
+        nameAr: `مكتب ${local}`,
+        role: `Cited Maritime Desk (${local})`,
+        roleAr: `بريد منشور في نتائج البحث العامة (${local})`,
+        department: classifyEmailDept(local),
+        email: webEmail,
+        isInferredPattern: false,
+        sourceUrl: effectiveWebsite ?? resolvedWebsite,
+        sourceNote: 'Observed publicly in live web search citations',
+      });
+      existingEmailSet.add(webEmail);
+    }
+  }
+
+  // Enrich Management & Procurement contacts with corporate pattern emails when domain has verified active MX
   if (finalOfficialDomain && finalDomainHealth?.hasMxRecords) {
     const patternHint = (parsed.company?.corporateEmailPattern || '').toLowerCase();
     const buildExecEmail = (fullName: string): string | null => {
@@ -673,7 +1398,6 @@ CRITICAL RULES:
       }
     }
 
-    // Ensure essential Procurement & Management desks are checked on the active corporate domain
     const priorityDesks: Array<{
       local: string;
       name: string;
@@ -731,6 +1455,14 @@ CRITICAL RULES:
         department: 'chartering',
       },
       {
+        local: 'operations',
+        name: 'Fleet Operations Desk',
+        nameAr: 'إدارة العمليات البحرية',
+        role: 'Marine & Fleet Operations',
+        roleAr: 'العمليات البحرية والأسطول',
+        department: 'operations',
+      },
+      {
         local: 'info',
         name: 'Corporate Head Office',
         nameAr: 'الإدارة العامة والاستعلامات',
@@ -751,7 +1483,7 @@ CRITICAL RULES:
           department: desk.department,
           email: deskEmail,
           isInferredPattern: true,
-          sourceUrl: parsed.company?.officialWebsite ?? resolvedWebsite,
+          sourceUrl: effectiveWebsite ?? parsed.company?.officialWebsite ?? resolvedWebsite,
           sourceNote: `Standard ${desk.department} corporate desk on active MX domain`,
         });
         existingEmailSet.add(deskEmail);
@@ -765,14 +1497,18 @@ CRITICAL RULES:
       let verification = null;
 
       if (emailClean) {
+        const isOnSite = crawlEmailSet.has(emailClean);
+        const isCited =
+          isOnSite ||
+          webObservedEmails.has(emailClean) ||
+          (geminiResult.usedGrounding && searchCorpusLower.includes(emailClean));
+
         verification = await verifySingleEmail({
           email: emailClean,
           targetDomain: finalOfficialDomain,
-          foundOnOfficialSite: crawlEmailSet.has(emailClean),
-          citedInWebSearch:
-            (geminiResult.usedGrounding && searchCorpusLower.includes(emailClean)) ||
-            crawlEmailSet.has(emailClean),
-          isInferredPattern: c.isInferredPattern,
+          foundOnOfficialSite: isOnSite,
+          citedInWebSearch: isCited,
+          isInferredPattern: c.isInferredPattern && !isOnSite && !isCited,
         });
       }
 
@@ -784,7 +1520,10 @@ CRITICAL RULES:
         roleAr: c.roleAr ?? undefined,
         department: c.department,
         email: emailClean,
-        isInferredPattern: Boolean(c.isInferredPattern),
+        isInferredPattern: Boolean(
+          c.isInferredPattern &&
+            !(emailClean && (crawlEmailSet.has(emailClean) || webObservedEmails.has(emailClean)))
+        ),
         phone: c.phone ?? null,
         linkedinOrProfileUrl: c.linkedinOrProfileUrl ?? null,
         sourceUrl: c.sourceUrl ?? null,
@@ -813,10 +1552,11 @@ CRITICAL RULES:
     company: {
       companyName: parsed.company?.companyName || query,
       companyNameAr: parsed.company?.companyNameAr ?? null,
-      officialWebsite: parsed.company?.officialWebsite ?? resolvedWebsite,
+      officialWebsite:
+        finalWebsiteAligned ?? parsed.company?.officialWebsite ?? resolvedWebsite,
       officialDomain: finalOfficialDomain,
-      headquarters: parsed.company?.headquarters ?? null,
-      country: parsed.company?.country ?? null,
+      headquarters: parsed.company?.headquarters ?? gleifIntel.hqCity ?? null,
+      country: parsed.company?.country ?? gleifIntel.country ?? null,
       fleetSummary: parsed.company?.fleetSummary ?? null,
       maritimeSector: parsed.company?.maritimeSector ?? null,
       corporateEmailPattern: parsed.company?.corporateEmailPattern ?? null,
@@ -824,8 +1564,8 @@ CRITICAL RULES:
       overviewEn: parsed.company?.overviewEn ?? null,
     },
     contacts: verifiedContacts,
-    directCrawlEmails: crawlResult.emails,
-    crawledPages: crawlResult.crawledPages,
+    directCrawlEmails: activeCrawlResult.emails,
+    crawledPages: activeCrawlResult.crawledPages,
     groundingSources,
     domainHealth: finalDomainHealth
       ? {
@@ -861,9 +1601,9 @@ export async function verifyEmailsWithWebSearch(params: {
 
   if (params.includeWebCheck && uniqueEmails.length > 0) {
     let usedGrounding = false;
-    if (Date.now() >= gemini4CooldownUntil) {
+    const ai = getAiClient();
+    if (ai && Date.now() >= gemini4CooldownUntil) {
       try {
-        const ai = getAiClient();
         const response = await Promise.race([
           ai.models.generateContent({
             model: 'gemini-4-hydrogen',
@@ -874,7 +1614,7 @@ export async function verifyEmailsWithWebSearch(params: {
             },
           }),
           new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('timeout')), 6500)
+            setTimeout(() => reject(new Error('timeout')), 6000)
           ),
         ]);
         const text = (response.text ?? '').toLowerCase();
@@ -905,9 +1645,15 @@ export async function verifyEmailsWithWebSearch(params: {
 
       await Promise.all(
         domainsToCheck.map(async (domain) => {
-          const crawled = await crawlCompanyWebsiteForEmails(`https://${domain}`);
+          const [crawled, bingRes] = await Promise.all([
+            crawlCompanyWebsiteForEmails(`https://${domain}`),
+            fetchBingWebSearch(`"@${domain}"`),
+          ]);
           for (const found of crawled.emails) {
             siteMatchedSet.add(found.toLowerCase());
+          }
+          for (const found of bingRes.emails) {
+            webCitedSet.add(found.toLowerCase());
           }
           for (const page of crawled.crawledPages.slice(0, 2)) {
             webSources.push({ title: `${domain} (Live Page)`, url: page });

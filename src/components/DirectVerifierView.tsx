@@ -54,7 +54,21 @@ export function DirectVerifierView({ lang }: DirectVerifierViewProps) {
           includeWebCheck,
         }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: {
+        error?: string;
+        results?: EmailVerificationResult[];
+        webSources?: GroundingSource[];
+      } = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          lang === 'ar'
+            ? 'تعذر قراءة استجابة الخادم. يرجى المحاولة مجدداً.'
+            : 'Invalid server response. Please try again.'
+        );
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Verification failed');
       }

@@ -483,7 +483,11 @@ export async function verifySingleEmail(options: {
 
 function isCleanExtractedEmail(email: string): boolean {
   const lower = email.toLowerCase();
-  const domain = lower.split('@')[1] ?? '';
+  if (/%/.test(lower)) return false;
+  const [local, domain] = lower.split('@');
+  if (!local || !domain) return false;
+  if (!/^[a-z0-9]/.test(local)) return false;
+  if (/^u00(3e|3c|26|22|27)/i.test(local)) return false;
   if (!EMAIL_REGEX.test(lower)) return false;
   if (IGNORED_NOISE_DOMAINS.some((noise) => domain.includes(noise))) return false;
   if (/\.(png|jpg|jpeg|gif|svg|webp|css|js|woff|woff2)$/i.test(lower)) return false;
@@ -508,10 +512,11 @@ function decodeCfEmail(hex: string): string | null {
   }
 }
 
-function extractEmailsFromHtml(rawHtml: string): string[] {
+export function extractEmailsFromHtml(rawHtml: string): string[] {
   const found = new Set<string>();
   const html = rawHtml
-    .replace(/&#64;|&#x40;|&commat;/gi, '@')
+    .replace(/\\u003c|\\u003e|\\u0026|\\u0022|\\u0027|&lt;|&gt;/gi, ' ')
+    .replace(/\\u0040|&#64;|&#x40;|&commat;/gi, '@')
     .replace(/&#46;|&#x2e;/gi, '.')
     .replace(/\s*\[at\]\s*|\s*\(at\)\s*/gi, '@')
     .replace(/\s*\[dot\]\s*|\s*\(dot\)\s*/gi, '.');
@@ -527,9 +532,15 @@ function extractEmailsFromHtml(rawHtml: string): string[] {
     }
   }
 
-  const mailtoMatches = html.match(/mailto:([^"'>?\s]+)/gi) ?? [];
+  const mailtoMatches = html.match(/mailto:([^"'>?\s\\]+)/gi) ?? [];
   for (const m of mailtoMatches) {
-    const cleaned = decodeURIComponent(m.replace(/^mailto:/i, '').trim()).toLowerCase();
+    const raw = m.replace(/^mailto:/i, '').trim();
+    let cleaned = raw.toLowerCase();
+    try {
+      cleaned = decodeURIComponent(raw).trim().toLowerCase();
+    } catch {
+      // keep raw lowercased value if percent-encoding is malformed
+    }
     if (isCleanExtractedEmail(cleaned)) {
       found.add(cleaned);
     }
@@ -537,13 +548,26 @@ function extractEmailsFromHtml(rawHtml: string): string[] {
 
   const plainMatches = html.match(HTML_EMAIL_EXTRACT_REGEX) ?? [];
   for (const candidate of plainMatches) {
-    const cleaned = candidate.trim().toLowerCase();
+    const cleaned = candidate.replace(/^u00(3e|3c|26|22|27)/i, '').trim().toLowerCase();
     if (isCleanExtractedEmail(cleaned)) {
       found.add(cleaned);
     }
   }
 
   return Array.from(found);
+}
+
+function extractPageTitleAndDescription(rawHtml: string): string {
+  const titleMatch = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '';
+  const descMatch =
+    rawHtml.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
+    rawHtml.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i)?.[1] ??
+    rawHtml.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)?.[1] ??
+    '';
+  return [titleMatch, descMatch]
+    .map((s) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(' — ');
 }
 
 function htmlToCleanText(rawHtml: string): string {
@@ -563,7 +587,7 @@ async function fetchHtmlPage(url: string): Promise<{ finalUrl: string; html: str
     const res = await fetch(url, {
       method: 'GET',
       redirect: 'follow',
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(3800),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -590,7 +614,7 @@ async function discoverUrlsFromSitemap(origin: string): Promise<string[]> {
 
   try {
     const res = await fetch(`${origin}/sitemap.xml`, {
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(3000),
       headers: { 'User-Agent': 'Mozilla/5.0' },
     });
     if (!res.ok) return [];
@@ -599,16 +623,16 @@ async function discoverUrlsFromSitemap(origin: string): Promise<string[]> {
 
     const subSitemaps = locs.filter((u) => u.endsWith('.xml'));
     const directUrls = locs.filter((u) => !u.endsWith('.xml') && relevantPattern.test(u));
-    discovered.push(...directUrls.slice(0, 14));
+    discovered.push(...directUrls.slice(0, 12));
 
-    if (subSitemaps.length > 0 && discovered.length < 10) {
+    if (subSitemaps.length > 0 && discovered.length < 8) {
       const priorityMaps = subSitemaps
         .filter((u) => /page|legal|main|corporate|about|contact|en/i.test(u))
         .slice(0, 2);
       await Promise.allSettled(
         priorityMaps.map(async (subUrl) => {
           const subRes = await fetch(subUrl, {
-            signal: AbortSignal.timeout(3000),
+            signal: AbortSignal.timeout(2500),
             headers: { 'User-Agent': 'Mozilla/5.0' },
           });
           if (!subRes.ok) return;
@@ -616,20 +640,22 @@ async function discoverUrlsFromSitemap(origin: string): Promise<string[]> {
           const subLocs = [...subXml.matchAll(/<loc>([^<]+)<\/loc>/gi)]
             .map((m) => m[1].trim())
             .filter((u) => !u.endsWith('.xml') && relevantPattern.test(u));
-          discovered.push(...subLocs.slice(0, 10));
+          discovered.push(...subLocs.slice(0, 8));
         })
       );
     }
   } catch {
     // ignore missing sitemap
   }
-  return Array.from(new Set(discovered)).slice(0, 14);
+  return Array.from(new Set(discovered)).slice(0, 12);
 }
 
 export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<{
   emails: string[];
   crawledPages: string[];
   pageTextHighlights: string;
+  finalWebsiteUrl: string | null;
+  siteSummary: string | null;
 }> {
   let baseUrl: URL;
   try {
@@ -638,15 +664,24 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
       : `https://${websiteUrl}`;
     baseUrl = new URL(normalized);
   } catch {
-    return { emails: [], crawledPages: [], pageTextHighlights: '' };
+    return {
+      emails: [],
+      crawledPages: [],
+      pageTextHighlights: '',
+      finalWebsiteUrl: null,
+      siteSummary: null,
+    };
   }
 
   const foundEmails = new Set<string>();
   const crawledPages: string[] = [];
   const textSnippets: string[] = [];
 
-  // 1. Fetch homepage + sitemap.xml in parallel (try www. fallback if bare origin fails)
-  let homePage = await fetchHtmlPage(baseUrl.origin);
+  // 1. Fetch entry page (try www. fallback if bare origin fails)
+  let homePage = await fetchHtmlPage(baseUrl.href);
+  if (!homePage && baseUrl.pathname !== '/') {
+    homePage = await fetchHtmlPage(baseUrl.origin);
+  }
   if (!homePage && !baseUrl.hostname.startsWith('www.')) {
     const wwwOrigin = `${baseUrl.protocol}//www.${baseUrl.hostname}`;
     homePage = await fetchHtmlPage(wwwOrigin);
@@ -655,7 +690,8 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     }
   }
 
-  const sitemapUrls = await discoverUrlsFromSitemap(baseUrl.origin);
+  const activeOrigin = homePage ? new URL(homePage.finalUrl).origin : baseUrl.origin;
+  const sitemapUrls = await discoverUrlsFromSitemap(activeOrigin);
 
   const targetUrls = new Set<string>(sitemapUrls);
   const fallbackPaths = [
@@ -663,31 +699,32 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     '/contact-us',
     '/legal',
     '/imprint',
-    '/impressum',
     '/about',
     '/about-us',
     '/procurement',
     '/purchasing',
     '/suppliers',
     '/management',
-    '/executive-management',
     '/leadership',
     '/offices',
     '/chartering',
     '/en/contact-us',
   ];
   for (const p of fallbackPaths) {
-    targetUrls.add(new URL(p, baseUrl.origin).toString());
+    targetUrls.add(new URL(p, activeOrigin).toString());
   }
+
+  let siteSummary: string | null = null;
 
   if (homePage) {
     crawledPages.push(homePage.finalUrl);
+    siteSummary = extractPageTitleAndDescription(homePage.html) || null;
     for (const email of extractEmailsFromHtml(homePage.html)) {
       foundEmails.add(email);
     }
     const homeClean = htmlToCleanText(homePage.html);
     if (homeClean.length > 80) {
-      textSnippets.push(`[Page: ${homePage.finalUrl}]\n${homeClean.slice(0, 1800)}`);
+      textSnippets.push(`[Page: ${homePage.finalUrl}]\n${homeClean.slice(0, 2000)}`);
     }
 
     const homeOrigin = new URL(homePage.finalUrl).origin;
@@ -696,7 +733,7 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     );
     let addedDynamic = 0;
     for (const href of hrefMatches) {
-      if (addedDynamic >= 12) break;
+      if (addedDynamic >= 10) break;
       if (
         !/contact|imprint|impressum|legal|procure|purchas|suppl|vendor|office|location|team|leadership|management|board|about|charter|crew|fleet|press|media/i.test(
           href
@@ -708,7 +745,7 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
         const resolved = new URL(href, homePage.finalUrl);
         if (
           resolved.hostname.replace(/^www\./, '') ===
-            baseUrl.hostname.replace(/^www\./, '') ||
+            new URL(homeOrigin).hostname.replace(/^www\./, '') ||
           resolved.origin === homeOrigin
         ) {
           targetUrls.add(resolved.toString());
@@ -721,7 +758,7 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
   }
 
   // 2. Crawl discovered + sitemap + fallback subpages in parallel
-  const subUrls = Array.from(targetUrls).slice(0, 22);
+  const subUrls = Array.from(targetUrls).slice(0, 16);
   await Promise.allSettled(
     subUrls.map(async (url) => {
       const page = await fetchHtmlPage(url);
@@ -741,5 +778,7 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     emails: Array.from(foundEmails).slice(0, 50),
     crawledPages: Array.from(new Set(crawledPages)),
     pageTextHighlights: textSnippets.join('\n\n').slice(0, 18000),
+    finalWebsiteUrl: homePage?.finalUrl ?? null,
+    siteSummary,
   };
 }

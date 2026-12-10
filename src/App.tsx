@@ -299,7 +299,17 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: trimmed, queryType: mode }),
       });
-      const data = await response.json();
+      const rawText = await response.text();
+      let data: { error?: string } & Partial<MaritimeSearchResponse> = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          lang === 'ar'
+            ? 'استغرق الخادم وقتاً أطول من المعتاد. يرجى إعادة المحاولة.'
+            : 'Server response timed out. Please try again.'
+        );
+      }
       if (!response.ok) {
         throw new Error(data.error || 'Search failed');
       }
