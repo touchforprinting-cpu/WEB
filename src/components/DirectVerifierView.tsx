@@ -13,9 +13,15 @@ import { VerificationStatus } from './VerificationBadge';
 
 interface DirectVerifierViewProps {
   lang: 'ar' | 'en';
+  isMobile?: boolean;
+  contained?: boolean;
 }
 
-export function DirectVerifierView({ lang }: DirectVerifierViewProps) {
+export function DirectVerifierView({
+  lang,
+  isMobile = false,
+  contained = false,
+}: DirectVerifierViewProps) {
   const [rawEmails, setRawEmails] = useState('');
   const [targetDomain, setTargetDomain] = useState('');
   const [includeWebCheck, setIncludeWebCheck] = useState(true);
@@ -115,8 +121,8 @@ export function DirectVerifierView({ lang }: DirectVerifierViewProps) {
         </div>
 
         <form onSubmit={handleVerify} className="pt-4 sm:pt-5 space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            <div className="lg:col-span-2">
+          <div className={`grid gap-4 ${isMobile ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-3'}`}>
+            <div className={isMobile ? '' : 'lg:col-span-2'}>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
                 {lang === 'ar'
                   ? 'عناوين البريد الإلكتروني (بريد في كل سطر أو مفصولة بفاصلة — حتى 25 بريداً)'
@@ -216,7 +222,7 @@ export function DirectVerifierView({ lang }: DirectVerifierViewProps) {
           </div>
 
           {/* Mobile Card List */}
-          <div className="md:hidden divide-y divide-slate-200">
+          <div className={isMobile ? 'divide-y divide-slate-200' : 'md:hidden divide-y divide-slate-200'}>
             {results.map((item) => (
               <div key={item.email} className="p-4 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -274,7 +280,7 @@ export function DirectVerifierView({ lang }: DirectVerifierViewProps) {
           </div>
 
           {/* Desktop Table */}
-          <div className="hidden md:block overflow-x-auto">
+          <div className={isMobile ? 'hidden' : 'hidden md:block overflow-x-auto'}>
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 text-start">
@@ -354,6 +360,8 @@ export function DirectVerifierView({ lang }: DirectVerifierViewProps) {
       <VerificationDetailModal
         verification={selectedVerification}
         lang={lang}
+        isMobile={isMobile}
+        contained={contained}
         onClose={() => setSelectedVerification(null)}
       />
     </div>

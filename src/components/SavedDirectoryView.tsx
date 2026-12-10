@@ -6,6 +6,7 @@ import { exportMaritimeResultCsv } from '../utils/csvExport';
 interface SavedDirectoryViewProps {
   entries: SavedDirectoryEntry[];
   lang: 'ar' | 'en';
+  isMobile?: boolean;
   onOpenEntry: (result: MaritimeSearchResponse) => void;
   onDeleteEntry: (id: string) => void;
   onGoSearch: () => void;
@@ -14,6 +15,7 @@ interface SavedDirectoryViewProps {
 export function SavedDirectoryView({
   entries,
   lang,
+  isMobile = false,
   onOpenEntry,
   onDeleteEntry,
   onGoSearch,
@@ -90,7 +92,7 @@ export function SavedDirectoryView({
 
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         {/* Mobile Card View */}
-        <div className="md:hidden divide-y divide-slate-200">
+        <div className={isMobile ? 'divide-y divide-slate-200' : 'md:hidden divide-y divide-slate-200'}>
           {filtered.map((entry) => {
             const { result } = entry;
             const verifiedCount = result.contacts.filter(
@@ -169,7 +171,7 @@ export function SavedDirectoryView({
         </div>
 
         {/* Desktop Table */}
-        <div className="hidden md:block overflow-x-auto">
+        <div className={isMobile ? 'hidden' : 'hidden md:block overflow-x-auto'}>
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 text-start">

@@ -27,11 +27,13 @@ import {
   LogOut,
   MailCheck,
   Menu,
+  Monitor,
   Search,
   Server,
   ShieldAlert,
   ShieldCheck,
   Ship,
+  Smartphone,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -123,6 +125,13 @@ export default function App() {
   const [lang, setLang] = useState<'ar' | 'en'>('ar');
   const [view, setView] = useState<AppView>('discover');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isSmallScreen, setIsSmallScreen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [mobilePreview, setMobilePreview] = useState(false);
+
+  const isMobile = isSmallScreen || mobilePreview;
+  const isContainedPreview = !isSmallScreen && mobilePreview;
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -249,6 +258,14 @@ export default function App() {
     });
 
     return () => unsub();
+  }, []);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)');
+    const update = () => setIsSmallScreen(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
   }, []);
 
   useEffect(() => {
@@ -509,15 +526,27 @@ export default function App() {
           'Verifying discovered email addresses and matching source citations...',
         ];
 
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+  const appShell = (
+    <div
+      className={
+        isContainedPreview
+          ? 'h-full bg-slate-50 text-slate-900 flex flex-col overflow-hidden relative'
+          : 'min-h-screen bg-slate-50 text-slate-900 flex flex-col overflow-x-hidden'
+      }
+    >
       {/* Top Bar Contract: compact 48px on mobile (<=15% sticky cap with bottom bar), 64px on desktop */}
-      <header className="sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-6 h-12 md:h-16 flex items-center justify-between gap-3 md:gap-8">
+      <header
+        className={`sticky top-0 z-30 bg-white border-b border-slate-200 px-3 sm:px-6 ${
+          isMobile ? 'h-12' : 'h-12 md:h-16'
+        } flex items-center justify-between gap-3 md:gap-8 shrink-0`}
+      >
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
           <button
             type="button"
             onClick={() => setMobileMenuOpen((v) => !v)}
-            className="lg:hidden min-w-[44px] min-h-[44px] -ms-2 inline-flex items-center justify-center text-slate-600 hover:text-slate-900 rounded-md"
+            className={`${
+              isMobile ? 'inline-flex' : 'lg:hidden inline-flex'
+            } min-w-[44px] min-h-[44px] -ms-2 items-center justify-center text-slate-600 hover:text-slate-900 rounded-md`}
             aria-label={lang === 'ar' ? 'القائمة' : 'Menu'}
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -530,51 +559,63 @@ export default function App() {
             }}
             className="flex items-baseline gap-2 min-w-0 whitespace-nowrap shrink-0"
           >
-            <span className="text-base md:text-lg font-bold tracking-tight text-slate-900">
+            <span
+              className={`${
+                isMobile ? 'text-base' : 'text-base md:text-lg'
+              } font-bold tracking-tight text-slate-900`}
+            >
               {lang === 'ar' ? siteSettings.siteNameAr : siteSettings.siteNameEn}
             </span>
-            <span className="hidden sm:inline text-xs font-medium text-cyan-800">
-              · {lang === 'ar' ? 'ليوبارد مارين' : 'Leopard Marine'}
-            </span>
+            {!isMobile && (
+              <span className="hidden sm:inline text-xs font-medium text-cyan-800">
+                · {lang === 'ar' ? 'ليوبارد مارين' : 'Leopard Marine'}
+              </span>
+            )}
           </a>
         </div>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
-          <button
-            type="button"
-            onClick={() => setView('discover')}
-            className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
-              view === 'discover' ? 'text-cyan-900 border-b-2 border-cyan-900' : ''
-            }`}
-          >
-            {lang === 'ar' ? 'الاستكشاف البحري' : 'Discovery'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('verify')}
-            className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
-              view === 'verify' ? 'text-cyan-900 border-b-2 border-cyan-900' : ''
-            }`}
-          >
-            {lang === 'ar' ? 'فحص الإيميلات' : 'Email Verifier'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setView('directory')}
-            className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
-              view === 'directory' ? 'text-cyan-900 border-b-2 border-cyan-900' : ''
-            }`}
-          >
-            {lang === 'ar' ? 'السجل المحفوظ' : 'Saved Directory'}
-          </button>
-          <a
-            href="#verification-methodology"
-            onClick={() => setView('discover')}
-            className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
-          >
-            {lang === 'ar' ? 'معايير التحقق' : 'Methodology'}
-          </a>
-        </nav>
+        {!isMobile && (
+          <nav className="hidden md:flex items-center gap-5 lg:gap-6 text-sm font-medium text-slate-600">
+            <button
+              type="button"
+              onClick={() => setView('discover')}
+              className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+                view === 'discover' ? 'text-cyan-900 border-b-2 border-cyan-900' : ''
+              }`}
+            >
+              {lang === 'ar' ? 'الاستكشاف البحري' : 'Discovery'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('verify')}
+              className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+                view === 'verify' ? 'text-cyan-900 border-b-2 border-cyan-900' : ''
+              }`}
+            >
+              {lang === 'ar' ? 'فحص الإيميلات' : 'Email Verifier'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('directory')}
+              className={`hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 pb-0.5 ${
+                view === 'directory' ? 'text-cyan-900 border-b-2 border-cyan-900' : ''
+              }`}
+            >
+              {lang === 'ar' ? 'السجل المحفوظ' : 'Saved Directory'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setMobilePreview(true);
+              }}
+              className="inline-flex items-center gap-1.5 text-cyan-800 hover:text-cyan-950 transition-colors whitespace-nowrap shrink-0 pb-0.5"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>{lang === 'ar' ? 'معاينة الموبايل' : 'Mobile Preview'}</span>
+            </button>
+          </nav>
+        )}
 
         <div className="flex items-center shrink-0">
           {result && view === 'discover' ? (
@@ -604,24 +645,34 @@ export default function App() {
         </div>
       </header>
 
-      <div className="flex-1 flex relative max-w-[1600px] w-full mx-auto">
+      <div
+        className={`flex-1 flex relative max-w-[1600px] w-full mx-auto ${
+          isContainedPreview ? 'overflow-y-auto overflow-x-hidden' : ''
+        }`}
+      >
         {mobileMenuOpen && (
           <div
-            className="fixed inset-0 z-40 bg-slate-950/40 backdrop-blur-[1px] lg:hidden"
+            className={`${
+              isContainedPreview ? 'absolute' : 'fixed'
+            } inset-0 z-40 bg-slate-950/40 backdrop-blur-[1px] ${isMobile ? '' : 'lg:hidden'}`}
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
         )}
 
-        {/* Sidebar Navigation (Static on Desktop, Slide-Out Drawer on Mobile/Tablet) */}
+        {/* Sidebar Navigation (Static on Desktop, Slide-Out Drawer on Mobile/Preview) */}
         <aside
           className={`${
             mobileMenuOpen
-              ? 'fixed inset-y-0 start-0 z-50 block w-72 max-w-[85vw] shadow-2xl'
+              ? `${
+                  isContainedPreview ? 'absolute' : 'fixed'
+                } inset-y-0 start-0 z-50 block w-72 max-w-[85%] shadow-2xl`
               : 'hidden'
-          } lg:block lg:static lg:w-64 shrink-0 bg-white border-e border-slate-200 p-4 space-y-5 overflow-y-auto pb-safe`}
+          } ${
+            isMobile ? '' : 'lg:block lg:static lg:w-64'
+          } shrink-0 bg-white border-e border-slate-200 p-4 space-y-5 overflow-y-auto pb-safe`}
         >
-          <div className="flex lg:hidden items-center justify-between pb-3 border-b border-slate-200">
+          <div className={`${isMobile ? 'flex' : 'flex lg:hidden'} items-center justify-between pb-3 border-b border-slate-200`}>
             <div className="min-w-0">
               <div className="text-sm font-bold text-slate-900 truncate">
                 {lang === 'ar' ? siteSettings.siteNameAr : siteSettings.siteNameEn}
@@ -749,6 +800,46 @@ export default function App() {
             </div>
           </div>
 
+          {!isSmallScreen && (
+            <div className="border-t border-slate-200 pt-5 space-y-2">
+              <p className="px-2.5 text-xs font-semibold text-slate-400">
+                {lang === 'ar' ? 'وضع العرض والمعاينة' : 'Display Mode'}
+              </p>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobilePreview(false);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`min-h-[36px] lg:min-h-[32px] inline-flex items-center justify-center gap-1 py-1.5 text-xs font-medium rounded transition-colors ${
+                    !mobilePreview
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Monitor className="w-3.5 h-3.5" />
+                  <span>{lang === 'ar' ? 'كمبيوتر' : 'Desktop'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobilePreview(true);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`min-h-[36px] lg:min-h-[32px] inline-flex items-center justify-center gap-1 py-1.5 text-xs font-medium rounded transition-colors ${
+                    mobilePreview
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>{lang === 'ar' ? 'موبايل' : 'Mobile'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {authReady && (
             <div className="border-t border-slate-200 pt-5 space-y-2.5">
               <p className="px-2.5 text-xs font-semibold text-slate-400">
@@ -823,13 +914,26 @@ export default function App() {
         </aside>
 
         {/* Main Content Area */}
-        <main className="flex-1 min-w-0 p-3.5 sm:p-6 lg:p-8 pb-24 md:pb-8 space-y-5 sm:space-y-6">
-          {view === 'verify' && <DirectVerifierView lang={lang} />}
+        <main
+          className={`flex-1 min-w-0 ${
+            isContainedPreview
+              ? 'p-3.5 pb-6 space-y-4'
+              : 'p-3.5 sm:p-6 lg:p-8 pb-24 md:pb-8 space-y-5 sm:space-y-6'
+          }`}
+        >
+          {view === 'verify' && (
+            <DirectVerifierView
+              lang={lang}
+              isMobile={isMobile}
+              contained={isContainedPreview}
+            />
+          )}
 
           {view === 'directory' && (
             <SavedDirectoryView
               entries={savedEntries}
               lang={lang}
+              isMobile={isMobile}
               onOpenEntry={(entryResult) => {
                 setResult(entryResult);
                 setQuery(entryResult.query);
@@ -874,12 +978,14 @@ export default function App() {
                         : 'Private Maritime Platform · Supervised by Leopard Marine'}
                     </p>
                     <h1
-                      className="text-xl sm:text-3xl font-bold text-white tracking-tight leading-snug"
+                      className={`${
+                        isMobile ? 'text-xl' : 'text-xl sm:text-3xl'
+                      } font-bold text-white tracking-tight leading-snug`}
                       style={{ textWrap: 'balance', letterSpacing: '0.005em' }}
                     >
                       {lang === 'ar' ? siteSettings.heroTitleAr : siteSettings.heroTitleEn}
                     </h1>
-                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                    <p className={`${isMobile ? 'text-xs' : 'text-xs sm:text-sm'} text-slate-300 leading-relaxed`}>
                       {lang === 'ar'
                         ? siteSettings.heroSubtitleAr || DEFAULT_SITE_SETTINGS.heroSubtitleAr
                         : siteSettings.heroSubtitleEn || DEFAULT_SITE_SETTINGS.heroSubtitleEn}
@@ -911,7 +1017,10 @@ export default function App() {
                   </div>
                 </div>
 
-                <form onSubmit={handleFormSubmit} className="flex flex-col sm:flex-row gap-2.5 sm:gap-3">
+                <form
+                  onSubmit={handleFormSubmit}
+                  className={`flex ${isMobile ? 'flex-col gap-2.5' : 'flex-col sm:flex-row gap-2.5 sm:gap-3'}`}
+                >
                   <div className="relative flex-1">
                     <Search className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2" />
                     <input
@@ -997,8 +1106,8 @@ export default function App() {
 
               {/* Empty / Welcome Overview Split (when no search result yet) */}
               {!loading && !result && (
-                <section className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-stretch">
-                  <div className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-4 sm:p-8 flex flex-col justify-between space-y-5 sm:space-y-6">
+                <section className={`grid gap-5 items-stretch ${isMobile ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-12 sm:gap-6'}`}>
+                  <div className={`${isMobile ? '' : 'lg:col-span-7 sm:p-8'} bg-white border border-slate-200 rounded-lg p-4 flex flex-col justify-between space-y-5 sm:space-y-6`}>
                     <div className="space-y-3">
                       <p className="text-xs font-semibold text-cyan-800">
                         {lang === 'ar'
@@ -1006,7 +1115,7 @@ export default function App() {
                           : 'Multi-Layer Verification · Zero Guesswork'}
                       </p>
                       <h2
-                        className="text-lg sm:text-2xl font-bold text-slate-900 leading-snug"
+                        className={`${isMobile ? 'text-lg' : 'text-lg sm:text-2xl'} font-bold text-slate-900 leading-snug`}
                         style={{ textWrap: 'balance' }}
                       >
                         {lang === 'ar'
@@ -1068,7 +1177,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="lg:col-span-5 relative bg-slate-950 border border-slate-200 rounded-lg overflow-hidden min-h-[280px] flex flex-col">
+                  <div className={`${isMobile ? 'min-h-[240px]' : 'lg:col-span-5 min-h-[280px]'} relative bg-slate-950 border border-slate-200 rounded-lg overflow-hidden flex flex-col`}>
                     {!vesselImgError ? (
                       <>
                         <img
@@ -1231,7 +1340,7 @@ export default function App() {
                               : `Vessel Registry & Management: ${result.vessel.vesselName}`}
                           </span>
                         </div>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div className={`grid grid-cols-2 ${isMobile ? '' : 'sm:grid-cols-4'} gap-3 text-xs`}>
                           <MetricCell
                             label="IMO"
                             value={result.vessel.imoNumber || '—'}
@@ -1276,7 +1385,13 @@ export default function App() {
                     )}
 
                     {/* Live Mail Server & Verification KPI Strip */}
-                    <div className="border border-slate-200 rounded-md bg-slate-50/70 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x rtl:divide-x-reverse divide-slate-200 text-xs">
+                    <div
+                      className={`border border-slate-200 rounded-md bg-slate-50/70 grid grid-cols-2 ${
+                        isMobile
+                          ? 'divide-y divide-slate-200'
+                          : 'sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x rtl:divide-x-reverse divide-slate-200'
+                      } text-xs`}
+                    >
                       <div className="p-3.5">
                         <div className="text-slate-500">
                           {lang === 'ar' ? 'خوادم البريد (DNS MX)' : 'Mail Infrastructure'}
@@ -1421,7 +1536,7 @@ export default function App() {
                     ) : (
                       <>
                         {/* Mobile Contact Card List */}
-                        <div className="md:hidden divide-y divide-slate-200">
+                        <div className={isMobile ? 'divide-y divide-slate-200' : 'md:hidden divide-y divide-slate-200'}>
                           {filteredContacts.map((contact) => {
                             const deptLabel =
                               DEPT_LABELS[contact.department]?.[lang] ?? contact.department;
@@ -1534,7 +1649,7 @@ export default function App() {
                         </div>
 
                         {/* Desktop Table */}
-                        <div className="hidden md:block overflow-x-auto">
+                        <div className={isMobile ? 'hidden' : 'hidden md:block overflow-x-auto'}>
                           <table className="w-full text-sm">
                           <thead>
                             <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600 text-start">
@@ -1769,7 +1884,13 @@ export default function App() {
       {/* Dedicated Mobile Bottom Tab Bar (56px height, total mobile fixed chrome <= 15%) */}
       <nav
         aria-label={lang === 'ar' ? 'التنقل السريع للموبايل' : 'Mobile Navigation'}
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 pb-safe"
+        className={`${
+          isContainedPreview
+            ? 'shrink-0 bg-white border-t border-slate-200'
+            : isMobile
+              ? 'fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 pb-safe'
+              : 'md:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 pb-safe'
+        }`}
       >
         <div className="grid grid-cols-4 h-14">
           <MobileTabButton
@@ -1822,10 +1943,41 @@ export default function App() {
         contactName={inspectedContact?.name}
         sourceUrl={inspectedContact?.sourceUrl}
         lang={lang}
+        isMobile={isMobile}
+        contained={isContainedPreview}
         onClose={() => setInspectedContact(null)}
       />
     </div>
   );
+
+  if (isContainedPreview) {
+    return (
+      <div className="min-h-screen bg-slate-900 py-4 px-3 flex flex-col items-center justify-start">
+        <div className="w-full max-w-[390px] mb-3 flex items-center justify-between gap-2 text-xs text-slate-200 px-1">
+          <div className="flex items-center gap-2 min-w-0">
+            <Smartphone className="w-4 h-4 text-cyan-400 shrink-0" />
+            <span className="font-medium truncate">
+              {lang === 'ar' ? 'معاينة واجهة الموبايل · 390px' : 'Mobile UI Preview · 390px'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMobilePreview(false)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-slate-900 font-semibold rounded-md hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Monitor className="w-3.5 h-3.5" />
+            <span>{lang === 'ar' ? 'العودة للكمبيوتر' : 'Back to Desktop'}</span>
+          </button>
+        </div>
+
+        <div className="w-full max-w-[390px] h-[780px] max-h-[calc(100vh-5rem)] bg-slate-50 text-slate-900 rounded-[28px] border-[6px] border-slate-800 shadow-2xl overflow-hidden flex flex-col relative">
+          {appShell}
+        </div>
+      </div>
+    );
+  }
+
+  return appShell;
 }
 
 function MobileTabButton({

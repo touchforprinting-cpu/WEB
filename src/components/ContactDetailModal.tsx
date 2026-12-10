@@ -14,6 +14,8 @@ interface VerificationDetailModalProps {
   contactName?: string;
   sourceUrl?: string | null;
   lang: 'ar' | 'en';
+  isMobile?: boolean;
+  contained?: boolean;
   onClose: () => void;
 }
 
@@ -22,6 +24,8 @@ export function VerificationDetailModal({
   contactName,
   sourceUrl,
   lang,
+  isMobile = false,
+  contained = false,
   onClose,
 }: VerificationDetailModalProps) {
   if (!verification) return null;
@@ -43,16 +47,20 @@ export function VerificationDetailModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/55 p-0 sm:p-4"
+      className={`${contained ? 'absolute' : 'fixed'} inset-0 z-50 flex ${
+        isMobile ? 'items-end justify-center p-0' : 'items-end sm:items-center justify-center p-0 sm:p-4'
+      } bg-slate-950/55`}
       onClick={onClose}
       role="dialog"
       aria-modal="true"
     >
       <div
-        className="w-full max-w-xl bg-white border border-slate-200 rounded-t-2xl sm:rounded-lg shadow-xl overflow-hidden pb-safe"
+        className={`w-full max-w-xl bg-white border border-slate-200 ${
+          isMobile ? 'rounded-t-2xl' : 'rounded-t-2xl sm:rounded-lg'
+        } shadow-xl overflow-hidden pb-safe`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="sm:hidden pt-2.5 pb-1 flex justify-center bg-slate-50">
+        <div className={`${isMobile ? 'flex' : 'flex sm:hidden'} pt-2.5 pb-1 justify-center bg-slate-50`}>
           <span className="w-10 h-1 rounded-full bg-slate-300" aria-hidden="true" />
         </div>
         <div className="flex items-center justify-between px-4 sm:px-6 py-3 sm:py-4 border-b border-slate-200 bg-slate-50">
