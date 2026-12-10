@@ -70,6 +70,8 @@ app.post('/api/maritime/search', async (req, res) => {
       userMessage = 'يرجى التحقق من صلاحية مفتاح API في لوحة الإعدادات (Settings > Secrets).';
     } else if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
       userMessage = 'تم تجاوز حد الطلبات المؤقت لمحرك البحث الذكي. يرجى الانتظار لحظات والمحاولة مجدداً.';
+    } else if (status === 503 || rawMessage.includes('UNAVAILABLE') || rawMessage.includes('high demand')) {
+      userMessage = 'محرك البحث يشهد ضغطاً مؤقتاً، يرجى إعادة المحاولة بعد لحظات.';
     }
 
     res.status(status >= 400 && status < 600 ? status : 500).json({

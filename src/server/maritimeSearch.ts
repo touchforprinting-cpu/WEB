@@ -376,28 +376,32 @@ Tasks:
       }
     }
 
-    const callFlashLite = () =>
-      ai.models.generateContent({
-        model: 'gemini-3.1-flash-lite',
-        contents: stage1Prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        },
-      });
-
-    let liteRes;
-    try {
-      liteRes = await callFlashLite();
-    } catch {
-      await new Promise((r) => setTimeout(r, 1200));
-      liteRes = await callFlashLite();
+    const fallbackModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
+    for (const modelName of fallbackModels) {
+      try {
+        const res = await ai.models.generateContent({
+          model: modelName,
+          contents: stage1Prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        });
+        return {
+          text: res.text ?? '',
+          sources: [] as GroundingSource[],
+          usedGrounding: false,
+          engineLabel: 'Gemini AI',
+        };
+      } catch {
+        await new Promise((r) => setTimeout(r, 700));
+      }
     }
 
     return {
-      text: liteRes.text ?? '',
+      text: '',
       sources: [] as GroundingSource[],
       usedGrounding: false,
-      engineLabel: 'Gemini AI',
+      engineLabel: 'Live Maritime Registries',
     };
   })();
 
@@ -448,7 +452,7 @@ Tasks:
     resolvedDomain ? inspectDomainHealth(resolvedDomain) : Promise.resolve(null),
   ]);
 
-  // Step 3: Structured Synthesis via fast reliable gemini-3.1-flash-lite
+  // Step 3: Structured Synthesis via fast reliable gemini-3.5-flash-lite (with fallback)
   const synthesisPrompt = `
 Synthesize all maritime intelligence below into clean, structured JSON.
 
@@ -479,9 +483,9 @@ CRITICAL RULES:
 5. Classify every contact's \`department\` accurately: 'management' | 'chartering' | 'operations' | 'technical' | 'crewing' | 'procurement' | 'general'.
 `.trim();
 
-  const runSynthesis = () =>
+  const runSynthesis = (modelName: string) =>
     ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
+      model: modelName,
       contents: synthesisPrompt,
       config: {
         responseMimeType: 'application/json',
@@ -561,12 +565,17 @@ CRITICAL RULES:
       },
     });
 
-  let synthesisResponse;
-  try {
-    synthesisResponse = await runSynthesis();
-  } catch {
-    await new Promise((r) => setTimeout(r, 1200));
-    synthesisResponse = await runSynthesis();
+  let synthesisText = '{}';
+  for (const modelName of ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']) {
+    try {
+      const res = await runSynthesis(modelName);
+      if (res.text) {
+        synthesisText = res.text;
+        break;
+      }
+    } catch {
+      await new Promise((r) => setTimeout(r, 700));
+    }
   }
 
   let parsed: {
@@ -576,7 +585,7 @@ CRITICAL RULES:
     contacts?: Array<Omit<MaritimeContact, 'id' | 'verification'>>;
   } = {};
   try {
-    parsed = JSON.parse(synthesisResponse.text ?? '{}');
+    parsed = JSON.parse(synthesisText);
   } catch {
     parsed = {};
   }
