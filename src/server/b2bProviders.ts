@@ -399,14 +399,24 @@ export async function fetchHunterDomainContacts(domain: string): Promise<{
 }> {
   const apiKey = cleanEnvKey(process.env.HUNTER_API_KEY);
   const cleanDomain = sanitizeDomain(domain);
-  if (!apiKey || !cleanDomain || hunterInvalidKeyCache === apiKey) {
+  if (!apiKey || !cleanDomain) {
     return {
       contacts: [],
       companyPatch: {},
       sources: [],
       active: false,
-      status: hunterInvalidKeyCache === apiKey ? 401 : null,
-      errorMessage: hunterInvalidKeyCache === apiKey ? 'Invalid API key' : 'Missing key',
+      status: null,
+      errorMessage: 'Missing key',
+    };
+  }
+  if (hunterInvalidKeyCache === apiKey) {
+    return {
+      contacts: [],
+      companyPatch: {},
+      sources: [],
+      active: false,
+      status: 401,
+      errorMessage: 'Invalid API key',
     };
   }
 
