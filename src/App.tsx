@@ -20,6 +20,7 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileText,
   Globe,
   Info,
   Loader2,
@@ -28,6 +29,7 @@ import {
   MailCheck,
   Menu,
   Monitor,
+  Phone,
   Search,
   Server,
   ShieldAlert,
@@ -489,7 +491,9 @@ export default function App() {
         (c.nameAr ?? '').toLowerCase().includes(textFilter) ||
         c.role.toLowerCase().includes(textFilter) ||
         (c.roleAr ?? '').toLowerCase().includes(textFilter) ||
-        (c.email ?? '').toLowerCase().includes(textFilter)
+        (c.email ?? '').toLowerCase().includes(textFilter) ||
+        (c.phone ?? '').toLowerCase().includes(textFilter) ||
+        (c.emailSignature ?? '').toLowerCase().includes(textFilter)
       );
     });
   }, [result, verdictFilter, deptFilter, contactSearch]);
@@ -1561,6 +1565,7 @@ export default function App() {
                                   </div>
                                   <VerificationStatus
                                     verdict={contact.verification?.verdict}
+                                    confidenceScore={contact.confidenceScore ?? contact.verification?.confidenceScore}
                                     hasEmail={Boolean(contact.email)}
                                     lang={lang}
                                   />
@@ -1596,12 +1601,36 @@ export default function App() {
                                   </div>
                                 )}
 
+                                {contact.emailSignature && (
+                                  <div className="bg-cyan-50/40 border border-cyan-200/80 rounded-md p-2.5 space-y-1">
+                                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-cyan-950">
+                                      <FileText className="w-3.5 h-3.5 text-cyan-800 shrink-0" />
+                                      <span>
+                                        {lang === 'ar'
+                                          ? 'توقيع المراسل المستخرج:'
+                                          : 'Extracted Email Signature:'}
+                                      </span>
+                                    </div>
+                                    <pre
+                                      className="text-[11px] font-mono text-slate-700 whitespace-pre-wrap break-words leading-relaxed max-h-24 overflow-hidden"
+                                      dir="ltr"
+                                    >
+                                      {contact.emailSignature}
+                                    </pre>
+                                  </div>
+                                )}
+
                                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                                   <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-                                    {contact.phone && (
-                                      <span className="font-mono tabular-nums" dir="ltr">
-                                        {contact.phone}
-                                      </span>
+                                    {(contact.directPhone || contact.phone) && (
+                                      <a
+                                        href={`tel:${(contact.directPhone || contact.phone || '').replace(/[^+\d]/g, '')}`}
+                                        className="inline-flex items-center gap-1 font-mono font-medium text-cyan-900 hover:underline tabular-nums py-1"
+                                        dir="ltr"
+                                      >
+                                        <Phone className="w-3 h-3 text-cyan-800 shrink-0" />
+                                        <span>{contact.directPhone || contact.phone}</span>
+                                      </a>
                                     )}
                                     {contact.sourceUrl && (
                                       <a
@@ -1621,13 +1650,14 @@ export default function App() {
                                         rel="noopener noreferrer"
                                         className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap py-1"
                                       >
-                                        <span>Profile</span>
+                                        <span>LinkedIn</span>
                                         <ExternalLink className="w-3 h-3" />
                                       </a>
                                     )}
                                     {!contact.sourceUrl &&
                                       !contact.linkedinOrProfileUrl &&
                                       !contact.phone &&
+                                      !contact.directPhone &&
                                       contact.sourceNote && (
                                         <span className="text-slate-400">{contact.sourceNote}</span>
                                       )}
@@ -1639,7 +1669,13 @@ export default function App() {
                                       onClick={() => setInspectedContact(contact)}
                                       className="min-h-[40px] px-3.5 py-2 text-xs font-medium text-cyan-900 bg-cyan-50 border border-cyan-200 hover:bg-cyan-100 rounded-md transition-colors whitespace-nowrap"
                                     >
-                                      {lang === 'ar' ? 'تقرير السيرفر' : 'Inspect'}
+                                      {contact.emailSignature
+                                        ? lang === 'ar'
+                                          ? 'التوقيع والفحص'
+                                          : 'Signature & Inspect'
+                                        : lang === 'ar'
+                                          ? 'تقرير السيرفر'
+                                          : 'Inspect'}
                                     </button>
                                   )}
                                 </div>
@@ -1727,17 +1763,37 @@ export default function App() {
                                   <td className="py-3.5 px-4">
                                     <VerificationStatus
                                       verdict={contact.verification?.verdict}
+                                      confidenceScore={contact.confidenceScore ?? contact.verification?.confidenceScore}
                                       hasEmail={Boolean(contact.email)}
                                       lang={lang}
                                     />
                                   </td>
 
                                   <td className="py-3.5 px-4 text-xs text-slate-600">
-                                    <div className="space-y-0.5">
-                                      {contact.phone && (
-                                        <div className="font-mono tabular-nums" dir="ltr">
-                                          {contact.phone}
+                                    <div className="space-y-1">
+                                      {(contact.directPhone || contact.phone) && (
+                                        <div>
+                                          <a
+                                            href={`tel:${(contact.directPhone || contact.phone || '').replace(/[^+\d]/g, '')}`}
+                                            className="inline-flex items-center gap-1 font-mono font-medium text-cyan-900 hover:underline tabular-nums"
+                                            dir="ltr"
+                                          >
+                                            <Phone className="w-3 h-3 text-cyan-800 shrink-0" />
+                                            <span>{contact.directPhone || contact.phone}</span>
+                                          </a>
                                         </div>
+                                      )}
+                                      {contact.emailSignature && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setInspectedContact(contact)}
+                                          className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-800 hover:underline whitespace-nowrap"
+                                        >
+                                          <FileText className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            {lang === 'ar' ? 'توقيع المراسل متاح' : 'View signature'}
+                                          </span>
+                                        </button>
                                       )}
                                       <div className="flex items-center gap-3">
                                         {contact.sourceUrl && (
@@ -1758,13 +1814,15 @@ export default function App() {
                                             rel="noopener noreferrer"
                                             className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap"
                                           >
-                                            <span>Profile</span>
+                                            <span>LinkedIn</span>
                                             <ExternalLink className="w-3 h-3" />
                                           </a>
                                         )}
                                         {!contact.sourceUrl &&
                                           !contact.linkedinOrProfileUrl &&
-                                          !contact.phone && (
+                                          !contact.phone &&
+                                          !contact.directPhone &&
+                                          !contact.emailSignature && (
                                             <span className="text-slate-400">
                                               {contact.sourceNote || '—'}
                                             </span>
@@ -1780,7 +1838,13 @@ export default function App() {
                                         onClick={() => setInspectedContact(contact)}
                                         className="text-xs font-medium text-cyan-800 hover:text-cyan-950 underline underline-offset-4 whitespace-nowrap"
                                       >
-                                        {lang === 'ar' ? 'تقرير السيرفر' : 'Inspect'}
+                                        {contact.emailSignature
+                                          ? lang === 'ar'
+                                            ? 'التوقيع والفحص'
+                                            : 'Signature & Inspect'
+                                          : lang === 'ar'
+                                            ? 'تقرير السيرفر'
+                                            : 'Inspect'}
                                       </button>
                                     ) : (
                                       <span className="text-xs text-slate-300">—</span>
@@ -1860,8 +1924,8 @@ export default function App() {
                 </div>
                 <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
                   {lang === 'ar'
-                    ? 'تجمع المنصة بين محرك البحث الذكي المدعوم بـ Google Search Grounding والزحف المباشر على الموقع الرسمي لشركة الملاحة وفحص السجلات التقنية الفعلية (DNS MX، SPF، DMARC، وبروتوكول SMTP). أي بريد لا يظهر منشوراً في مصدر موثق أو لا يجتاز فحص النطاق يتم تمييزه بوضوح بدلاً من تقديم عناوين وهمية.'
-                    : 'Marsa combines AI-assisted Google Search Grounding, direct live HTML crawling of official shipping company websites, and server-side DNS MX, SPF, DMARC, and SMTP probes. Executives without a publicly published email are clearly marked instead of fabricating unverified addresses.'}
+                    ? 'تجمع المنصة بين تقنيات الكشف المباشر على مواقع الشركات والوثائق العامة والنشرات البحرية لاستخراج الإيميلات وتوقيعات المراسلين وأرقام الهواتف الحقيقية، مع اكتشاف نمط الدومين المؤسسي (أسلوب GetProspect و Seamless.AI) وفحص كل بريد عبر DNS MX وSPF وDMARC وبروتوكول SMTP وCatch-All وحساب درجة ثقة رقمية دقيقة.'
+                    : 'Marsa combines live official website and public document crawling to capture verbatim emails, email signatures, and direct phone numbers with automatic corporate pattern detection and multi-layer DNS MX, SPF, DMARC, SMTP, and Catch-All verification.'}
                 </p>
               </section>
             </>
@@ -1941,6 +2005,9 @@ export default function App() {
       <VerificationDetailModal
         verification={inspectedContact?.verification ?? null}
         contactName={inspectedContact?.name}
+        phone={inspectedContact?.phone}
+        directPhone={inspectedContact?.directPhone}
+        emailSignature={inspectedContact?.emailSignature}
         sourceUrl={inspectedContact?.sourceUrl}
         lang={lang}
         isMobile={isMobile}

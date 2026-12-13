@@ -30,6 +30,7 @@ export interface EmailVerificationResult {
   citedInWebSearch: boolean;
   matchesTargetDomain: boolean;
   verdict: VerificationVerdict;
+  confidenceScore?: number;
   checksSummaryAr: string;
   checksSummaryEn: string;
   checkedAt: string;
@@ -52,6 +53,9 @@ export interface MaritimeContact {
   email: string | null;
   isInferredPattern: boolean;
   phone?: string | null;
+  directPhone?: string | null;
+  emailSignature?: string | null;
+  confidenceScore?: number;
   linkedinOrProfileUrl?: string | null;
   sourceUrl?: string | null;
   sourceNote?: string | null;
@@ -115,4 +119,17 @@ export interface SavedDirectoryEntry {
   id: string;
   savedAt: string;
   result: MaritimeSearchResponse;
+}
+
+export interface PersonFinderResponse {
+  fullName: string;
+  companyOrDomain: string;
+  resolvedDomain: string | null;
+  detectedPattern: string | null;
+  bestEmail: EmailVerificationResult | null;
+  candidates: EmailVerificationResult[];
+  emailSignature: string | null;
+  directPhone: string | null;
+  linkedinProfileUrl: string | null;
+  webSources: GroundingSource[];
 }

@@ -357,6 +357,7 @@ export async function verifySingleEmail(options: {
       citedInWebSearch: false,
       matchesTargetDomain: false,
       verdict: 'invalid',
+      confidenceScore: 0,
       checksSummaryAr: 'صيغة البريد الإلكتروني غير صحيحة تقنياً.',
       checksSummaryEn: 'Invalid RFC email address syntax.',
       checkedAt,
@@ -457,6 +458,30 @@ export async function verifySingleEmail(options: {
         : `Active mail server (${health.mailProvider}), but this specific address lacks direct public citation.`;
   }
 
+  let confidenceScore = 0;
+  if (verdict !== 'invalid') {
+    confidenceScore = 44;
+    if (health.hasMxRecords) confidenceScore += 10;
+    if (health.hasSpf) confidenceScore += 4;
+    if (health.hasDmarc) confidenceScore += 4;
+    if (matchesTargetDomain && !isFreeProvider) confidenceScore += 6;
+    if (foundOnOfficialSite) confidenceScore += 22;
+    else if (citedInWebSearch && !isInferred) confidenceScore += 14;
+    if (smtpStatus === 'accepted') confidenceScore += 14;
+    else if (smtpStatus === 'catch_all') confidenceScore += 4;
+    else if (smtpStatus === 'port_blocked') confidenceScore += 2;
+
+    if (verdict === 'pattern_unverified') {
+      confidenceScore = Math.min(confidenceScore, 64);
+    } else if (verdict === 'domain_active_cited') {
+      confidenceScore = Math.max(74, Math.min(confidenceScore, 89));
+    } else if (verdict === 'verified_real') {
+      confidenceScore = Math.max(88, Math.min(confidenceScore, 99));
+    }
+  } else {
+    confidenceScore = smtpStatus === 'rejected' ? 8 : 0;
+  }
+
   return {
     email,
     domain,
@@ -475,6 +500,7 @@ export async function verifySingleEmail(options: {
     citedInWebSearch,
     matchesTargetDomain,
     verdict,
+    confidenceScore,
     checksSummaryAr,
     checksSummaryEn,
     checkedAt,
@@ -555,6 +581,240 @@ export function extractEmailsFromHtml(rawHtml: string): string[] {
   }
 
   return Array.from(found);
+}
+
+export interface EmailSignatureContext {
+  email: string;
+  signatureSnippet: string;
+  phones: string[];
+  extractedName?: string;
+  extractedRole?: string;
+  pageUrl: string;
+}
+
+const LABELED_PHONE_RE =
+  /(?:Tel|Telephone|Phone|Ph|Mob|Mobile|Direct|Direct\s*Line|Cell|Office|WhatsApp|T|M|D)\s*[:.#-]?\s*(\+?[0-9][0-9\s().\-\/]{6,22}[0-9])/gi;
+const INTL_PHONE_RE =
+  /(\+[1-9][0-9]{0,2}[\s().-]*(?:\(?[0-9]{1,5}\)?[\s().-]*){2,5}[0-9]{2,5})/g;
+const TEL_HREF_RE = /tel:(\+?[0-9][0-9\s().\-\/]{6,22}[0-9])/gi;
+
+function isPlausiblePhoneNumber(raw: string): boolean {
+  const cleaned = raw.trim();
+  if (!cleaned) return false;
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(cleaned)) return false;
+  if (/^(?:19|20)\d{2}\s*[-–]\s*(?:19|20)\d{2}$/.test(cleaned)) return false;
+  if (/^IMO\b/i.test(cleaned)) return false;
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 16) return false;
+  if (/^(\d)\1{5,}$/.test(digits)) return false;
+  if (!cleaned.startsWith('+') && digits.length === 7) return false; // avoid bare 7-digit IMO/ID numbers without country/area framing
+  return true;
+}
+
+function normalizePhone(raw: string): string {
+  return raw.replace(/\s+/g, ' ').replace(/^[.:;\s-]+|[.,;\s-]+$/g, '').trim();
+}
+
+export function extractPhoneNumbersFromText(text: string): string[] {
+  const found = new Set<string>();
+  const addCandidate = (cand: string) => {
+    const norm = normalizePhone(cand);
+    if (isPlausiblePhoneNumber(norm)) {
+      found.add(norm);
+    }
+  };
+
+  for (const m of text.matchAll(TEL_HREF_RE)) {
+    if (m[1]) addCandidate(m[1]);
+  }
+  for (const m of text.matchAll(LABELED_PHONE_RE)) {
+    if (m[1]) addCandidate(m[1]);
+  }
+  for (const m of text.matchAll(INTL_PHONE_RE)) {
+    if (m[1]) addCandidate(m[1]);
+  }
+
+  return Array.from(found).slice(0, 8);
+}
+
+function decodeBasicEntities(input: string): string {
+  return input
+    .replace(/\\u003c|\\u003e|\\u0026|\\u0022|\\u0027/gi, ' ')
+    .replace(/\\u0040|&#64;|&#x40;|&commat;/gi, '@')
+    .replace(/&#46;|&#x2e;/gi, '.')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s*\[at\]\s*|\s*\(at\)\s*/gi, '@')
+    .replace(/\s*\[dot\]\s*|\s*\(dot\)\s*/gi, '.');
+}
+
+function htmlToStructuredLines(rawHtml: string): string[] {
+  // Replace tel: href anchors with visible text so phone links stay attached to nearby emails
+  const withTel = rawHtml.replace(
+    /href=["']tel:([^"']+)["']/gi,
+    (_m, num) => `>Tel: ${num}<`
+  );
+  const withBlocks = decodeBasicEntities(withTel)
+    .replace(/<script[\s\S]*?<\/script>/gi, '\n')
+    .replace(/<style[\s\S]*?<\/style>/gi, '\n')
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '\n')
+    .replace(/<\/?(?:br|p|div|li|tr|td|th|h[1-6]|section|article|address|footer|header|blockquote)[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  return withBlocks
+    .split(/\r?\n+/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => line.length >= 2 && line.length <= 280);
+}
+
+const ROLE_HINT_RE =
+  /\b(ceo|cfo|coo|cto|director|manager|head of|superintendent|officer|captain|capt\.|master|coordinator|executive|president|vp|vice president|chartering|procurement|purchasing|supply|operations|technical|crewing|manning|dpa|marine|fleet|broker|agent|contact|desk)\b/i;
+
+function inferNameAndRoleFromLines(
+  nearbyLines: string[],
+  email: string
+): { extractedName?: string; extractedRole?: string } {
+  let extractedName: string | undefined;
+  let extractedRole: string | undefined;
+
+  for (const line of nearbyLines) {
+    const clean = line
+      .replace(email, '')
+      .replace(/^(?:e-?mail|mail|contact|to|from)\s*[:\-]?\s*/i, '')
+      .trim();
+    if (!clean || clean.length < 3 || clean.length > 75) continue;
+    if (/^(?:tel|phone|mob|mobile|fax|http|www\.|copyright|all rights|cookie)/i.test(clean)) {
+      continue;
+    }
+
+    if (!extractedRole && ROLE_HINT_RE.test(clean)) {
+      extractedRole = clean;
+      continue;
+    }
+
+    if (
+      !extractedName &&
+      /^(?:Capt\.?\s+|Eng\.?\s+|Dr\.?\s+|Mr\.?\s+|Ms\.?\s+)?[A-Z][a-zA-Z.'-]+(?:\s+[A-Z][a-zA-Z.'-]+){1,3}$/.test(
+        clean
+      ) &&
+      !ROLE_HINT_RE.test(clean)
+    ) {
+      extractedName = clean;
+    }
+  }
+
+  return { extractedName, extractedRole };
+}
+
+export function extractEmailContextsFromLines(
+  lines: string[],
+  pageUrl: string
+): EmailSignatureContext[] {
+  const contexts = new Map<string, EmailSignatureContext>();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const matches = line.match(HTML_EMAIL_EXTRACT_REGEX) ?? [];
+    for (const candidate of matches) {
+      const cleaned = candidate.replace(/^u00(3e|3c|26|22|27)/i, '').trim().toLowerCase();
+      if (!isCleanExtractedEmail(cleaned)) continue;
+
+      const start = Math.max(0, i - 3);
+      const end = Math.min(lines.length, i + 4);
+      const windowLines = lines
+        .slice(start, end)
+        .filter((l) => !/cookie|privacy policy|terms of use|all rights reserved/i.test(l));
+
+      const signatureSnippet = windowLines.join('\n').slice(0, 380).trim();
+      const phones = extractPhoneNumbersFromText(signatureSnippet);
+      const { extractedName, extractedRole } = inferNameAndRoleFromLines(
+        windowLines,
+        cleaned
+      );
+
+      const existing = contexts.get(cleaned);
+      const score =
+        (phones.length > 0 ? 3 : 0) +
+        (extractedName ? 2 : 0) +
+        (extractedRole ? 2 : 0) +
+        Math.min(2, Math.floor(signatureSnippet.length / 80));
+      const prevScore = existing
+        ? (existing.phones.length > 0 ? 3 : 0) +
+          (existing.extractedName ? 2 : 0) +
+          (existing.extractedRole ? 2 : 0) +
+          Math.min(2, Math.floor(existing.signatureSnippet.length / 80))
+        : -1;
+
+      if (!existing || score > prevScore) {
+        contexts.set(cleaned, {
+          email: cleaned,
+          signatureSnippet,
+          phones,
+          extractedName,
+          extractedRole,
+          pageUrl,
+        });
+      }
+    }
+  }
+
+  return Array.from(contexts.values());
+}
+
+export function extractEmailContextsFromHtml(
+  rawHtml: string,
+  pageUrl: string
+): { contexts: EmailSignatureContext[]; jsonLdPhones: string[] } {
+  const lines = htmlToStructuredLines(rawHtml);
+  const contexts = extractEmailContextsFromLines(lines, pageUrl);
+
+  // Also parse <script type="application/ld+json"> for structured corporate email & telephone ContactPoints
+  const jsonLdPhones: string[] = [];
+  const ldBlocks = [
+    ...rawHtml.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi),
+  ];
+  for (const block of ldBlocks) {
+    try {
+      const jsonText = block[1].trim();
+      for (const phoneMatch of jsonText.matchAll(/"telephone"\s*:\s*"([^"]+)"/gi)) {
+        const norm = normalizePhone(phoneMatch[1]);
+        if (isPlausiblePhoneNumber(norm)) jsonLdPhones.push(norm);
+      }
+      for (const emailMatch of jsonText.matchAll(/"email"\s*:\s*"([^"]+)"/gi)) {
+        const cleaned = emailMatch[1].replace(/^mailto:/i, '').trim().toLowerCase();
+        if (isCleanExtractedEmail(cleaned) && !contexts.some((c) => c.email === cleaned)) {
+          contexts.push({
+            email: cleaned,
+            signatureSnippet: [
+              cleaned,
+              ...jsonLdPhones.slice(0, 2).map((p) => `Tel: ${p}`),
+            ].join('\n'),
+            phones: jsonLdPhones.slice(0, 2),
+            pageUrl,
+          });
+        }
+      }
+    } catch {
+      // ignore invalid JSON-LD
+    }
+  }
+
+  return { contexts, jsonLdPhones: Array.from(new Set(jsonLdPhones)) };
+}
+
+export function extractEmailContextsFromText(
+  text: string,
+  sourceUrl: string
+): EmailSignatureContext[] {
+  const lines = text
+    .split(/\r?\n|(?:\s*\|\s*)|(?:\s+—\s+)|(?:\s{2,})/)
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 2 && l.length <= 280);
+  return extractEmailContextsFromLines(lines, sourceUrl);
 }
 
 function extractPageTitleAndDescription(rawHtml: string): string {
@@ -652,6 +912,8 @@ async function discoverUrlsFromSitemap(origin: string): Promise<string[]> {
 
 export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<{
   emails: string[];
+  emailSignatures: Record<string, EmailSignatureContext>;
+  sitePhones: string[];
   crawledPages: string[];
   pageTextHighlights: string;
   finalWebsiteUrl: string | null;
@@ -666,6 +928,8 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
   } catch {
     return {
       emails: [],
+      emailSignatures: {},
+      sitePhones: [],
       crawledPages: [],
       pageTextHighlights: '',
       finalWebsiteUrl: null,
@@ -674,8 +938,28 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
   }
 
   const foundEmails = new Set<string>();
+  const emailSignatures = new Map<string, EmailSignatureContext>();
+  const sitePhones = new Set<string>();
   const crawledPages: string[] = [];
   const textSnippets: string[] = [];
+
+  const absorbPageExtraction = (html: string, pageUrl: string) => {
+    for (const email of extractEmailsFromHtml(html)) {
+      foundEmails.add(email);
+    }
+    const { contexts, jsonLdPhones } = extractEmailContextsFromHtml(html, pageUrl);
+    for (const p of jsonLdPhones) {
+      sitePhones.add(p);
+    }
+    for (const ctx of contexts) {
+      foundEmails.add(ctx.email);
+      for (const p of ctx.phones) sitePhones.add(p);
+      const prev = emailSignatures.get(ctx.email);
+      if (!prev || ctx.phones.length > prev.phones.length || ctx.signatureSnippet.length > prev.signatureSnippet.length) {
+        emailSignatures.set(ctx.email, ctx);
+      }
+    }
+  };
 
   // 1. Fetch entry page (try www. fallback if bare origin fails)
   let homePage = await fetchHtmlPage(baseUrl.href);
@@ -719,10 +1003,11 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
   if (homePage) {
     crawledPages.push(homePage.finalUrl);
     siteSummary = extractPageTitleAndDescription(homePage.html) || null;
-    for (const email of extractEmailsFromHtml(homePage.html)) {
-      foundEmails.add(email);
-    }
+    absorbPageExtraction(homePage.html, homePage.finalUrl);
     const homeClean = htmlToCleanText(homePage.html);
+    for (const p of extractPhoneNumbersFromText(homeClean)) {
+      sitePhones.add(p);
+    }
     if (homeClean.length > 80) {
       textSnippets.push(`[Page: ${homePage.finalUrl}]\n${homeClean.slice(0, 2000)}`);
     }
@@ -764,10 +1049,11 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
       const page = await fetchHtmlPage(url);
       if (!page) return;
       crawledPages.push(page.finalUrl);
-      for (const email of extractEmailsFromHtml(page.html)) {
-        foundEmails.add(email);
-      }
+      absorbPageExtraction(page.html, page.finalUrl);
       const cleanText = htmlToCleanText(page.html);
+      for (const p of extractPhoneNumbersFromText(cleanText)) {
+        sitePhones.add(p);
+      }
       if (cleanText.length > 80 && textSnippets.join('\n').length < 18000) {
         textSnippets.push(`[Page: ${page.finalUrl}]\n${cleanText.slice(0, 2200)}`);
       }
@@ -776,9 +1062,137 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
 
   return {
     emails: Array.from(foundEmails).slice(0, 50),
+    emailSignatures: Object.fromEntries(emailSignatures),
+    sitePhones: Array.from(sitePhones).slice(0, 12),
     crawledPages: Array.from(new Set(crawledPages)),
     pageTextHighlights: textSnippets.join('\n\n').slice(0, 18000),
     finalWebsiteUrl: homePage?.finalUrl ?? null,
     siteSummary,
   };
+}
+
+export type CorporatePatternId =
+  | 'first.last'
+  | 'flast'
+  | 'f.last'
+  | 'first_last'
+  | 'firstlast'
+  | 'first';
+
+export function detectCorporateEmailPattern(
+  observedEmails: string[],
+  targetDomain?: string | null
+): { patternId: CorporatePatternId; patternDisplay: string } | null {
+  const cleanDomain = (targetDomain ?? '').toLowerCase().replace(/^www\./, '');
+  const counts: Record<CorporatePatternId, number> = {
+    'first.last': 0,
+    flast: 0,
+    'f.last': 0,
+    first_last: 0,
+    firstlast: 0,
+    first: 0,
+  };
+
+  for (const raw of observedEmails) {
+    const email = raw.trim().toLowerCase();
+    const [local, dom] = email.split('@');
+    if (!local || !dom) continue;
+    if (cleanDomain && dom !== cleanDomain && !dom.endsWith(`.${cleanDomain}`)) {
+      continue;
+    }
+    const base = local.split('+')[0];
+    if (ROLE_PREFIXES.has(base) || ROLE_PREFIXES.has(base.split('.')[0])) {
+      continue;
+    }
+
+    if (/^[a-z]{2,}\.[a-z]{2,}$/.test(base)) {
+      counts['first.last'] += 3;
+    } else if (/^[a-z]\.[a-z]{2,}$/.test(base)) {
+      counts['f.last'] += 3;
+    } else if (/^[a-z]{2,}_[a-z]{2,}$/.test(base)) {
+      counts['first_last'] += 3;
+    } else if (/^[a-z]{4,18}$/.test(base)) {
+      // Ambiguous between flast / firstlast / first; slight bump for flast when >= 6 chars
+      if (base.length >= 6) counts.flast += 1;
+    }
+  }
+
+  const best = (Object.entries(counts) as Array<[CorporatePatternId, number]>).sort(
+    (a, b) => b[1] - a[1]
+  )[0];
+  if (!best || best[1] <= 0) return null;
+
+  const domSuffix = cleanDomain ? `@${cleanDomain}` : '@company.com';
+  return {
+    patternId: best[0],
+    patternDisplay: `${best[0]}${domSuffix}`,
+  };
+}
+
+export function generatePersonEmailPermutations(
+  fullName: string,
+  domain: string,
+  preferredPattern?: CorporatePatternId | string | null
+): string[] {
+  const cleanDomain = domain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split('/')[0];
+  if (!cleanDomain || !cleanDomain.includes('.')) return [];
+
+  const cleanedName = fullName
+    .replace(/^(mr\.|ms\.|mrs\.|dr\.|eng\.|capt\.|captain)\s+/i, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z\s-]/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const parts = cleanedName.split(/\s+/).filter((p) => p.length >= 1);
+  if (parts.length === 0) return [];
+
+  const first = parts[0];
+  const last = parts.length > 1 ? parts[parts.length - 1] : '';
+
+  const mapPattern = (id: CorporatePatternId): string | null => {
+    if (!last) return id === 'first' ? `${first}@${cleanDomain}` : null;
+    switch (id) {
+      case 'first.last':
+        return `${first}.${last}@${cleanDomain}`;
+      case 'flast':
+        return `${first[0]}${last}@${cleanDomain}`;
+      case 'f.last':
+        return `${first[0]}.${last}@${cleanDomain}`;
+      case 'first_last':
+        return `${first}_${last}@${cleanDomain}`;
+      case 'firstlast':
+        return `${first}${last}@${cleanDomain}`;
+      case 'first':
+        return `${first}@${cleanDomain}`;
+    }
+  };
+
+  const order: CorporatePatternId[] = [
+    'first.last',
+    'flast',
+    'f.last',
+    'first_last',
+    'firstlast',
+    'first',
+  ];
+
+  const hintLower = (preferredPattern ?? '').toLowerCase();
+  const hintedId = order.find((id) => hintLower.includes(id));
+  if (hintedId) {
+    order.sort((a, b) => (a === hintedId ? -1 : b === hintedId ? 1 : 0));
+  }
+
+  const out: string[] = [];
+  for (const id of order) {
+    const email = mapPattern(id);
+    if (email && !out.includes(email)) out.push(email);
+  }
+  return out;
 }

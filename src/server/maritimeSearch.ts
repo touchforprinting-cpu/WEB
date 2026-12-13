@@ -12,7 +12,12 @@ import {
 } from './aiProviders.ts';
 import {
   crawlCompanyWebsiteForEmails,
+  detectCorporateEmailPattern,
+  type EmailSignatureContext,
+  extractEmailContextsFromText,
   extractEmailsFromHtml,
+  extractPhoneNumbersFromText,
+  generatePersonEmailPermutations,
   inspectDomainHealth,
   verifySingleEmail,
 } from './verifier.ts';
@@ -246,6 +251,8 @@ interface BingResultItem {
 async function fetchBingWebSearch(searchQuery: string): Promise<{
   results: BingResultItem[];
   emails: string[];
+  signatures: EmailSignatureContext[];
+  phones: string[];
   summary: string;
 }> {
   try {
@@ -259,11 +266,13 @@ async function fetchBingWebSearch(searchQuery: string): Promise<{
         'Accept-Language': 'en-US,en;q=0.9',
       },
     });
-    if (!res.ok) return { results: [], emails: [], summary: '' };
+    if (!res.ok) return { results: [], emails: [], signatures: [], phones: [], summary: '' };
 
     const html = await res.text();
     const results: BingResultItem[] = [];
     const foundEmails = new Set<string>();
+    const signatures: EmailSignatureContext[] = [];
+    const foundPhones = new Set<string>();
 
     const blocks = [...html.matchAll(/<li class="b_algo"[\s\S]*?<\/li>/g)];
     for (const blockMatch of blocks.slice(0, 8)) {
@@ -280,9 +289,20 @@ async function fetchBingWebSearch(searchQuery: string): Promise<{
         snippetRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
       );
 
-      for (const e of extractEmailsFromHtml(`${title} ${snippet}`)) {
-        foundEmails.add(e);
+      const combinedText = `${title}\n${snippet}`;
+      for (const e of extractEmailsFromHtml(combinedText)) {
+        if (!/bing\.com|microsoft\.com|msn\.com|live\.com/i.test(e)) {
+          foundEmails.add(e);
+        }
       }
+      for (const p of extractPhoneNumbersFromText(combinedText)) {
+        foundPhones.add(p);
+      }
+      const snippetContexts = extractEmailContextsFromText(
+        combinedText,
+        targetUrl || url
+      ).filter((ctx) => !/bing\.com|microsoft\.com|msn\.com|live\.com/i.test(ctx.email));
+      signatures.push(...snippetContexts);
 
       if (targetUrl && title) {
         results.push({ url: targetUrl, title, snippet });
@@ -295,13 +315,13 @@ async function fetchBingWebSearch(searchQuery: string): Promise<{
 
     return {
       results,
-      emails: Array.from(foundEmails).filter(
-        (e) => !/bing\.com|microsoft\.com|msn\.com|live\.com/i.test(e)
-      ),
+      emails: Array.from(foundEmails),
+      signatures,
+      phones: Array.from(foundPhones),
       summary,
     };
   } catch {
-    return { results: [], emails: [], summary: '' };
+    return { results: [], emails: [], signatures: [], phones: [], summary: '' };
   }
 }
 
@@ -772,8 +792,15 @@ Tasks:
 
   const bingCompanyExtraPromise =
     params.queryType === 'vessel'
-      ? Promise.resolve({ results: [], emails: [], summary: '' })
-      : fetchBingWebSearch(`${normalizeAscii(query)} procurement chartering email contact`);
+      ? Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' })
+      : fetchBingWebSearch(`${normalizeAscii(query)} procurement chartering email contact Tel`);
+
+  const bingLinkedInLeadershipPromise =
+    params.queryType === 'vessel'
+      ? Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' })
+      : fetchBingWebSearch(
+          `site:linkedin.com/in/ "${normalizeAscii(query)}" (procurement OR purchasing OR chartering OR "managing director" OR "fleet" OR "technical")`
+        );
 
   const [
     geminiResult,
@@ -784,6 +811,7 @@ Tasks:
     gleifIntel,
     bingPrimary,
     bingExtra,
+    bingLinkedIn,
   ] = await Promise.all([
     geminiPromise,
     querySecondaryEngines(stage1Prompt, params.engines),
@@ -811,6 +839,7 @@ Tasks:
     fetchGleifIntel(query),
     bingVesselOrCompanyPromise,
     bingCompanyExtraPromise,
+    bingLinkedInLeadershipPromise,
   ]);
 
   // Guard against unrelated Wikipedia matches when VesselFinder or MagicPort already confirmed this query is a vessel
@@ -926,7 +955,13 @@ Tasks:
   ).slice(0, 2);
 
   let operatorWikiIntel = { summary: '', officialWebsite: null as string | null, sources: [] as GroundingSource[] };
-  let operatorBing = { results: [] as BingResultItem[], emails: [] as string[], summary: '' };
+  let operatorBing = {
+    results: [] as BingResultItem[],
+    emails: [] as string[],
+    signatures: [] as EmailSignatureContext[],
+    phones: [] as string[],
+    summary: '',
+  };
 
   if (!resolvedWebsite && operatorCandidates.length > 0) {
     const lookups = await Promise.all(
@@ -948,6 +983,8 @@ Tasks:
       operatorWikiIntel.sources.push(...item.opWiki.sources);
       operatorBing.results.push(...item.opBing.results);
       operatorBing.emails.push(...item.opBing.emails);
+      operatorBing.signatures.push(...item.opBing.signatures);
+      operatorBing.phones.push(...item.opBing.phones);
       if (item.opBing.summary) {
         operatorBing.summary = [operatorBing.summary, item.opBing.summary]
           .filter(Boolean)
@@ -978,12 +1015,14 @@ Tasks:
     }
   }
 
-  // Step 2: Live official website HTML crawl + domain-level public email search + DNS MX/SPF/DMARC lookup
-  const [crawlResult, domainHealth, domainEmailSearch] = await Promise.all([
+  // Step 2: Live official website HTML crawl + domain-level public correspondence/signature search + DNS MX/SPF/DMARC lookup
+  const [crawlResult, domainHealth, domainEmailSearch, signatureEmailSearch] = await Promise.all([
     resolvedWebsite
       ? crawlCompanyWebsiteForEmails(resolvedWebsite)
       : Promise.resolve({
           emails: [],
+          emailSignatures: {} as Record<string, EmailSignatureContext>,
+          sitePhones: [] as string[],
           crawledPages: [],
           pageTextHighlights: '',
           finalWebsiteUrl: null,
@@ -992,7 +1031,10 @@ Tasks:
     resolvedDomain ? inspectDomainHealth(resolvedDomain) : Promise.resolve(null),
     resolvedDomain
       ? fetchBingWebSearch(`"@${resolvedDomain}" procurement OR chartering OR contact email`)
-      : Promise.resolve({ results: [], emails: [], summary: '' }),
+      : Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' }),
+    resolvedDomain
+      ? fetchBingWebSearch(`"@${resolvedDomain}" "Tel" OR "Mobile" OR "Direct" OR "Regards" OR filetype:pdf`)
+      : Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' }),
   ]);
 
   // Handle corporate domain redirects (e.g. pomaritime.com -> dpworld.com)
@@ -1008,17 +1050,51 @@ Tasks:
       ? await inspectDomainHealth(effectiveDomain)
       : domainHealth;
 
+  const signatureMap = new Map<string, EmailSignatureContext>(
+    Object.entries(crawlResult.emailSignatures)
+  );
+  const absorbSignatureContexts = (items: EmailSignatureContext[]) => {
+    for (const ctx of items) {
+      const key = ctx.email.toLowerCase();
+      const prev = signatureMap.get(key);
+      if (
+        !prev ||
+        ctx.phones.length > prev.phones.length ||
+        ctx.signatureSnippet.length > prev.signatureSnippet.length
+      ) {
+        signatureMap.set(key, ctx);
+      }
+    }
+  };
+
+  absorbSignatureContexts([
+    ...bingPrimary.signatures,
+    ...bingExtra.signatures,
+    ...operatorBing.signatures,
+    ...domainEmailSearch.signatures,
+    ...signatureEmailSearch.signatures,
+  ]);
+
   const webObservedEmails = new Set<string>([
     ...bingPrimary.emails,
     ...bingExtra.emails,
     ...operatorBing.emails,
     ...domainEmailSearch.emails,
+    ...signatureEmailSearch.emails,
   ]);
-  for (const s of domainEmailSearch.results.slice(0, 3)) {
+  for (const s of [...domainEmailSearch.results.slice(0, 3), ...signatureEmailSearch.results.slice(0, 3)]) {
     allSourcesMap.set(s.url, { title: s.title, url: s.url });
   }
 
   const groundingSources = Array.from(allSourcesMap.values()).slice(0, 20);
+
+  const signatureHighlightsText = Array.from(signatureMap.values())
+    .slice(0, 12)
+    .map(
+      (s) =>
+        `Email: ${s.email}${s.phones.length ? ` | Phones: ${s.phones.join(', ')}` : ''}\nSource: ${s.pageUrl}\nSignature Block:\n${s.signatureSnippet}`
+    )
+    .join('\n---\n');
 
   // Step 3: Structured Synthesis via Gemini (gracefully falls back if Gemini is unavailable/503)
   const synthesisPrompt = `
@@ -1037,12 +1113,16 @@ ${operatorWikiIntel.summary ? `\n=== OPERATOR WIKIPEDIA / WIKIDATA ===\n${operat
 ${gleifIntel.summary ? `\n=== GLEIF CORPORATE REGISTRY ===\n${gleifIntel.summary}` : ''}
 ${bingPrimary.summary ? `\n=== LIVE WEB SEARCH SNIPPETS ===\n${bingPrimary.summary}` : ''}
 ${operatorBing.summary ? `\n=== OPERATOR WEB SNIPPETS ===\n${operatorBing.summary}` : ''}
+${signatureEmailSearch.summary ? `\n=== DOMAIN SIGNATURE & CORRESPONDENCE CITATIONS ===\n${signatureEmailSearch.summary}` : ''}
 
-=== DIRECT LIVE WEBSITE CRAWL (Extracted directly from company HTML) ===
+=== DIRECT LIVE WEBSITE CRAWL & EXTRACTED SIGNATURES ===
 Crawled pages: ${crawlResult.crawledPages.join(', ') || 'None'}
 Observed emails on site: ${crawlResult.emails.join(', ') || 'None'}
 Observed emails in live web snippets: ${Array.from(webObservedEmails).join(', ') || 'None'}
+Observed corporate phones: ${crawlResult.sitePhones.join(', ') || 'None'}
 Site summary: ${crawlResult.siteSummary || 'None'}
+Extracted Email Signatures & Contact Blocks:
+${signatureHighlightsText || 'None'}
 Live page text (contact/team/leadership/about/procurement):
 ${crawlResult.pageTextHighlights || 'None'}
 
@@ -1052,9 +1132,10 @@ ${groundingSources.map((s) => `- ${s.title}: ${s.url}`).join('\n')}
 CRITICAL RULES:
 1. Include ALL real emails observed in the Direct Live Website Crawl and Live Web Snippets.
 2. Extract ALL named Executive Management & Procurement/Purchasing leaders mentioned in the Live Website Crawl text or research.
-3. If an executive/manager's exact email was NOT observed verbatim on the website, set \`email: null\` and \`isInferredPattern: false\`, AND fill \`corporateEmailPattern\` (e.g. "first.last@${effectiveDomain || 'domain.com'}") so the verification engine can derive and check their corporate pattern separately!
-4. Provide accurate Arabic translations alongside English maritime terms (\`overviewAr\`, \`overviewEn\`, \`roleAr\`, \`nameAr\`, \`companyNameAr\`).
-5. Classify every contact's \`department\` accurately: 'management' | 'chartering' | 'operations' | 'technical' | 'crewing' | 'procurement' | 'general'.
+3. Attach exact observed \`phone\` and \`emailSignature\` ONLY when genuinely present in the crawled HTML, JSON-LD, signature blocks, or web snippets above. NEVER fabricate or guess phone numbers or email signatures.
+4. If an executive/manager's exact email was NOT observed verbatim on the website, set \`email: null\` and \`isInferredPattern: false\`, AND fill \`corporateEmailPattern\` (e.g. "first.last@${effectiveDomain || 'domain.com'}") so the verification engine can derive and check their corporate pattern separately!
+5. Provide accurate Arabic translations alongside English maritime terms (\`overviewAr\`, \`overviewEn\`, \`roleAr\`, \`nameAr\`, \`companyNameAr\`).
+6. Classify every contact's \`department\` accurately: 'management' | 'chartering' | 'operations' | 'technical' | 'crewing' | 'procurement' | 'general'.
 `.trim();
 
   const runSynthesis = (modelName: string, level: ThinkingLevel) => {
@@ -1128,6 +1209,7 @@ CRITICAL RULES:
                     email: { type: Type.STRING, nullable: true },
                     isInferredPattern: { type: Type.BOOLEAN },
                     phone: { type: Type.STRING, nullable: true },
+                    emailSignature: { type: Type.STRING, nullable: true },
                     linkedinOrProfileUrl: { type: Type.STRING, nullable: true },
                     sourceUrl: { type: Type.STRING, nullable: true },
                     sourceNote: { type: Type.STRING, nullable: true },
@@ -1260,7 +1342,7 @@ CRITICAL RULES:
   }
 
   const rawContacts = parsed.contacts ?? [];
-  const searchCorpusLower = `${combinedResearchText}\n${crawlResult.pageTextHighlights}\n${bingPrimary.summary}\n${bingExtra.summary}\n${domainEmailSearch.summary}`.toLowerCase();
+  const searchCorpusLower = `${combinedResearchText}\n${crawlResult.pageTextHighlights}\n${bingPrimary.summary}\n${bingExtra.summary}\n${domainEmailSearch.summary}\n${signatureEmailSearch.summary}`.toLowerCase();
 
   const synthesizedDomain =
     extractDomainFromUrl(parsed.company?.officialDomain) ||
@@ -1278,19 +1360,22 @@ CRITICAL RULES:
     !AGGREGATOR_OR_NON_CORP_RE.test(finalOfficialDomain)
   ) {
     finalWebsiteAligned = `https://www.${finalOfficialDomain}`;
-    const [reCrawl, reBing] = await Promise.all([
+    const [reCrawl, reBing, reSigBing] = await Promise.all([
       crawlCompanyWebsiteForEmails(finalWebsiteAligned),
       fetchBingWebSearch(`"@${finalOfficialDomain}" procurement OR chartering OR contact email`),
+      fetchBingWebSearch(`"@${finalOfficialDomain}" "Tel" OR "Mobile" OR "Direct" OR "Regards" OR filetype:pdf`),
     ]);
     if (reCrawl.emails.length > 0 || reCrawl.crawledPages.length > 0) {
       activeCrawlResult = reCrawl;
       if (reCrawl.finalWebsiteUrl) {
         finalWebsiteAligned = reCrawl.finalWebsiteUrl;
       }
+      absorbSignatureContexts(Object.values(reCrawl.emailSignatures));
     }
-    for (const e of reBing.emails) {
+    for (const e of [...reBing.emails, ...reSigBing.emails]) {
       webObservedEmails.add(e);
     }
+    absorbSignatureContexts([...reBing.signatures, ...reSigBing.signatures]);
   }
 
   const crawlEmailSet = new Set(activeCrawlResult.emails.map((e) => e.toLowerCase()));
@@ -1316,26 +1401,34 @@ CRITICAL RULES:
     return 'general';
   };
 
-  // Add all directly crawled emails from official website HTML
+  // Add all directly crawled emails from official website HTML (with signature & phone context when captured)
   for (const crawledEmail of activeCrawlResult.emails) {
     if (!existingEmailSet.has(crawledEmail)) {
       const local = crawledEmail.split('@')[0];
+      const sig = signatureMap.get(crawledEmail.toLowerCase());
       rawContacts.push({
-        name: `${local}@`,
-        nameAr: `مكتب ${local}`,
-        role: `Published Company Desk (${local})`,
-        roleAr: `بريد منشور مباشرة على الموقع الرسمي (${local})`,
+        name: sig?.extractedName || `${local}@`,
+        nameAr: sig?.extractedName ? sig.extractedName : `مكتب ${local}`,
+        role: sig?.extractedRole || `Published Company Desk (${local})`,
+        roleAr: sig?.extractedRole
+          ? sig.extractedRole
+          : `بريد منشور مباشرة على الموقع الرسمي (${local})`,
         department: classifyEmailDept(local),
         email: crawledEmail,
         isInferredPattern: false,
-        sourceUrl: finalWebsiteAligned ?? parsed.company?.officialWebsite ?? resolvedWebsite,
-        sourceNote: 'Extracted directly from live company website HTML',
+        phone: sig?.phones?.[0] ?? null,
+        directPhone: sig?.phones?.[0] ?? null,
+        emailSignature: sig?.signatureSnippet ?? null,
+        sourceUrl: sig?.pageUrl ?? finalWebsiteAligned ?? parsed.company?.officialWebsite ?? resolvedWebsite,
+        sourceNote: sig?.signatureSnippet
+          ? 'Extracted with live page signature/contact block'
+          : 'Extracted directly from live company website HTML',
       });
       existingEmailSet.add(crawledEmail);
     }
   }
 
-  // Add any real emails observed in live Bing/public search snippets matching the target domain
+  // Add any real emails observed in live Bing/public correspondence snippets matching the target domain
   for (const webEmail of webObservedEmails) {
     const emailDomain = webEmail.split('@')[1] ?? '';
     const matchesCorp =
@@ -1345,54 +1438,85 @@ CRITICAL RULES:
         (resolvedDomain && emailDomain === resolvedDomain));
     if (matchesCorp && !existingEmailSet.has(webEmail)) {
       const local = webEmail.split('@')[0];
+      const sig = signatureMap.get(webEmail.toLowerCase());
       rawContacts.push({
-        name: `${local}@`,
-        nameAr: `مكتب ${local}`,
-        role: `Cited Maritime Desk (${local})`,
-        roleAr: `بريد منشور في نتائج البحث العامة (${local})`,
+        name: sig?.extractedName || `${local}@`,
+        nameAr: sig?.extractedName ? sig.extractedName : `مكتب ${local}`,
+        role: sig?.extractedRole || `Cited Maritime Desk (${local})`,
+        roleAr: sig?.extractedRole
+          ? sig.extractedRole
+          : `بريد منشور في نتائج ومراسلات الويب العامة (${local})`,
         department: classifyEmailDept(local),
         email: webEmail,
         isInferredPattern: false,
-        sourceUrl: effectiveWebsite ?? resolvedWebsite,
-        sourceNote: 'Observed publicly in live web search citations',
+        phone: sig?.phones?.[0] ?? null,
+        directPhone: sig?.phones?.[0] ?? null,
+        emailSignature: sig?.signatureSnippet ?? null,
+        sourceUrl: sig?.pageUrl ?? effectiveWebsite ?? resolvedWebsite,
+        sourceNote: sig?.signatureSnippet
+          ? 'Observed publicly with correspondence signature block'
+          : 'Observed publicly in live web search citations',
       });
       existingEmailSet.add(webEmail);
     }
   }
 
+  // Auto-detect corporate pattern from real observed emails (GetProspect-style pattern inference)
+  const observedPatternMatch = detectCorporateEmailPattern(
+    [...activeCrawlResult.emails, ...Array.from(webObservedEmails)],
+    finalOfficialDomain
+  );
+  const resolvedCorporatePattern =
+    observedPatternMatch?.patternDisplay ||
+    parsed.company?.corporateEmailPattern ||
+    (finalOfficialDomain ? `first.last@${finalOfficialDomain}` : null);
+
+  // Add named maritime leaders discovered via LinkedIn search citations (if not already listed)
+  const existingNamesSet = new Set(
+    rawContacts.map((c) => c.name.trim().toLowerCase()).filter(Boolean)
+  );
+  for (const liItem of bingLinkedIn.results.slice(0, 5)) {
+    if (!/linkedin\.com\/in\//i.test(liItem.url)) continue;
+    const parts = liItem.title.replace(/\s*\|\s*LinkedIn.*$/i, '').split(/\s+-\s+/);
+    const personName = parts[0]?.trim();
+    const personRole = parts[1]?.trim() || 'Maritime Executive / Manager';
+    if (
+      personName &&
+      /^[A-Za-z][A-Za-z.'-]+\s+[A-Za-z.'-]+/.test(personName) &&
+      !existingNamesSet.has(personName.toLowerCase())
+    ) {
+      rawContacts.push({
+        name: personName,
+        role: personRole,
+        department: classifyEmailDept(`${personName} ${personRole}`),
+        email: null,
+        isInferredPattern: true,
+        linkedinOrProfileUrl: liItem.url,
+        sourceUrl: liItem.url,
+        sourceNote: 'Public leadership profile cited via LinkedIn search',
+      });
+      existingNamesSet.add(personName.toLowerCase());
+    }
+  }
+
   // Enrich Management & Procurement contacts with corporate pattern emails when domain has verified active MX
   if (finalOfficialDomain && finalDomainHealth?.hasMxRecords) {
-    const patternHint = (parsed.company?.corporateEmailPattern || '').toLowerCase();
-    const buildExecEmail = (fullName: string): string | null => {
-      const cleaned = fullName
-        .replace(/^(mr\.|ms\.|mrs\.|dr\.|eng\.|capt\.|captain)\s+/i, '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-zA-Z\s-]/g, ' ')
-        .trim()
-        .toLowerCase();
-      const parts = cleaned.split(/\s+/).filter((p) => p.length > 1);
-      if (parts.length < 2) return null;
-      const first = parts[0];
-      const last = parts[parts.length - 1];
-      if (patternHint.includes('flast') || patternHint.includes('firstinitial')) {
-        return `${first[0]}${last}@${finalOfficialDomain}`;
-      }
-      if (patternHint.includes('f.last')) {
-        return `${first[0]}.${last}@${finalOfficialDomain}`;
-      }
-      return `${first}.${last}@${finalOfficialDomain}`;
-    };
+    const patternHint = (resolvedCorporatePattern || '').toLowerCase();
 
     for (const contact of rawContacts) {
       if (!contact.email && contact.name) {
-        const candidate = buildExecEmail(contact.name);
+        const candidates = generatePersonEmailPermutations(
+          contact.name,
+          finalOfficialDomain,
+          patternHint
+        );
+        const candidate = candidates[0] ?? null;
         if (candidate && !existingEmailSet.has(candidate)) {
           contact.email = candidate;
           contact.isInferredPattern = true;
           contact.sourceNote =
             contact.sourceNote ||
-            `Corporate pattern derived from verified name (${finalOfficialDomain})`;
+            `Corporate pattern (${resolvedCorporatePattern}) derived from verified name`;
           existingEmailSet.add(candidate);
         }
       }
@@ -1491,9 +1615,12 @@ CRITICAL RULES:
     }
   }
 
+  const primarySitePhone = activeCrawlResult.sitePhones[0] ?? null;
+
   const verifiedContacts: MaritimeContact[] = await Promise.all(
     rawContacts.map(async (c) => {
       const emailClean = c.email?.trim().toLowerCase() || null;
+      const sig = emailClean ? signatureMap.get(emailClean) : undefined;
       let verification = null;
 
       if (emailClean) {
@@ -1501,6 +1628,7 @@ CRITICAL RULES:
         const isCited =
           isOnSite ||
           webObservedEmails.has(emailClean) ||
+          Boolean(sig) ||
           (geminiResult.usedGrounding && searchCorpusLower.includes(emailClean));
 
         verification = await verifySingleEmail({
@@ -1510,7 +1638,22 @@ CRITICAL RULES:
           citedInWebSearch: isCited,
           isInferredPattern: c.isInferredPattern && !isOnSite && !isCited,
         });
+
+        if (verification && sig?.signatureSnippet && typeof verification.confidenceScore === 'number') {
+          verification.confidenceScore = Math.min(99, verification.confidenceScore + 3);
+        }
       }
+
+      const directPhone = c.directPhone ?? sig?.phones?.[0] ?? null;
+      const resolvedPhone =
+        c.phone ||
+        directPhone ||
+        (!c.isInferredPattern || c.department === 'general' ? primarySitePhone : null) ||
+        null;
+      const resolvedSignature = c.emailSignature || sig?.signatureSnippet || null;
+      const resolvedSourceUrl = c.sourceUrl || sig?.pageUrl || null;
+      const confidenceScore =
+        verification?.confidenceScore ?? (emailClean ? 50 : 20);
 
       return {
         id: crypto.randomUUID(),
@@ -1524,9 +1667,12 @@ CRITICAL RULES:
           c.isInferredPattern &&
             !(emailClean && (crawlEmailSet.has(emailClean) || webObservedEmails.has(emailClean)))
         ),
-        phone: c.phone ?? null,
+        phone: resolvedPhone,
+        directPhone,
+        emailSignature: resolvedSignature,
+        confidenceScore,
         linkedinOrProfileUrl: c.linkedinOrProfileUrl ?? null,
-        sourceUrl: c.sourceUrl ?? null,
+        sourceUrl: resolvedSourceUrl,
         sourceNote: c.sourceNote ?? null,
         verification,
       };
@@ -1542,7 +1688,8 @@ CRITICAL RULES:
   verifiedContacts.sort((a, b) => {
     const rankA = a.verification ? (verdictRank[a.verification.verdict] ?? 4) : 5;
     const rankB = b.verification ? (verdictRank[b.verification.verdict] ?? 4) : 5;
-    return rankA - rankB;
+    if (rankA !== rankB) return rankA - rankB;
+    return (b.confidenceScore ?? 0) - (a.confidenceScore ?? 0);
   });
 
   return {
@@ -1559,7 +1706,7 @@ CRITICAL RULES:
       country: parsed.company?.country ?? gleifIntel.country ?? null,
       fleetSummary: parsed.company?.fleetSummary ?? null,
       maritimeSector: parsed.company?.maritimeSector ?? null,
-      corporateEmailPattern: parsed.company?.corporateEmailPattern ?? null,
+      corporateEmailPattern: resolvedCorporatePattern,
       overviewAr: parsed.company?.overviewAr ?? null,
       overviewEn: parsed.company?.overviewEn ?? null,
     },
@@ -1677,5 +1824,135 @@ export async function verifyEmailsWithWebSearch(params: {
   return {
     results,
     webSources: webSources.slice(0, 10),
+  };
+}
+
+export async function findPersonCorporateEmail(params: {
+  fullName: string;
+  companyOrDomain: string;
+  role?: string;
+}) {
+  const fullName = params.fullName.trim();
+  const rawTarget = params.companyOrDomain.trim();
+  let resolvedDomain: string | null = null;
+
+  const domainCandidate = rawTarget
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split('/')[0];
+
+  if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domainCandidate)) {
+    resolvedDomain = domainCandidate;
+  } else {
+    const [wikiRes, bingCompany] = await Promise.all([
+      fetchWikipediaAndWikidataIntel(rawTarget),
+      fetchBingWebSearch(`${normalizeAscii(rawTarget)} shipping maritime official website`),
+    ]);
+    resolvedDomain =
+      extractDomainFromUrl(wikiRes.officialWebsite) ||
+      bingCompany.results
+        .filter((r) => isCorporateCandidateUrl(r.url))
+        .map((r) => extractDomainFromUrl(r.url))
+        .find((d): d is string => Boolean(d && isDomainRelevantToHints(d, [rawTarget]))) ||
+      null;
+  }
+
+  const webSources: GroundingSource[] = [];
+  if (!resolvedDomain) {
+    return {
+      fullName,
+      companyOrDomain: rawTarget,
+      resolvedDomain: null,
+      detectedPattern: null,
+      bestEmail: null,
+      candidates: [],
+      emailSignature: null,
+      directPhone: null,
+      linkedinProfileUrl: null,
+      webSources,
+    };
+  }
+
+  const [crawled, domainBing, personBing, linkedInBing] = await Promise.all([
+    crawlCompanyWebsiteForEmails(`https://${resolvedDomain}`),
+    fetchBingWebSearch(`"@${resolvedDomain}" "Tel" OR "Mobile" OR "Regards" OR procurement OR chartering`),
+    fetchBingWebSearch(`"${normalizeAscii(fullName)}" "@${resolvedDomain}" OR "${resolvedDomain}"`),
+    fetchBingWebSearch(`site:linkedin.com/in/ "${normalizeAscii(fullName)}" "${normalizeAscii(rawTarget)}"`),
+  ]);
+
+  const observedPool = Array.from(
+    new Set([
+      ...crawled.emails,
+      ...domainBing.emails,
+      ...personBing.emails,
+    ])
+  ).map((e) => e.toLowerCase());
+
+  const detectedPatternObj = detectCorporateEmailPattern(observedPool, resolvedDomain);
+  const permutations = generatePersonEmailPermutations(
+    fullName,
+    resolvedDomain,
+    detectedPatternObj?.patternId
+  );
+
+  const nameTokens = normalizeAscii(fullName)
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+
+  const directMatchedEmails = observedPool.filter((e) => {
+    const local = e.split('@')[0] ?? '';
+    return nameTokens.length >= 2 && nameTokens.every((tok) => local.includes(tok));
+  });
+
+  const allCandidates = Array.from(new Set([...directMatchedEmails, ...permutations])).slice(0, 6);
+
+  const siteEmailSet = new Set(crawled.emails.map((e) => e.toLowerCase()));
+  const webEmailSet = new Set([...domainBing.emails, ...personBing.emails].map((e) => e.toLowerCase()));
+
+  const verifiedCandidates = await Promise.all(
+    allCandidates.map((email) =>
+      verifySingleEmail({
+        email,
+        targetDomain: resolvedDomain,
+        foundOnOfficialSite: siteEmailSet.has(email),
+        citedInWebSearch: webEmailSet.has(email) || siteEmailSet.has(email),
+        isInferredPattern: !siteEmailSet.has(email) && !webEmailSet.has(email),
+      })
+    )
+  );
+
+  const sigMap = new Map<string, EmailSignatureContext>(
+    Object.entries(crawled.emailSignatures)
+  );
+  for (const sig of [...domainBing.signatures, ...personBing.signatures]) {
+    if (!sigMap.has(sig.email)) sigMap.set(sig.email, sig);
+  }
+
+  for (const r of [...personBing.results.slice(0, 3), ...domainBing.results.slice(0, 2)]) {
+    webSources.push({ title: r.title, url: r.url });
+  }
+  for (const page of crawled.crawledPages.slice(0, 2)) {
+    webSources.push({ title: `${resolvedDomain} (Official Site)`, url: page });
+  }
+
+  verifiedCandidates.sort((a, b) => (b.confidenceScore ?? 0) - (a.confidenceScore ?? 0));
+  const bestEmail = verifiedCandidates[0] ?? null;
+  const matchedSig = bestEmail ? sigMap.get(bestEmail.email) : undefined;
+  const linkedinProfileUrl =
+    linkedInBing.results.find((r) => /linkedin\.com\/in\//i.test(r.url))?.url ?? null;
+
+  return {
+    fullName,
+    companyOrDomain: rawTarget,
+    resolvedDomain,
+    detectedPattern: detectedPatternObj?.patternDisplay ?? null,
+    bestEmail,
+    candidates: verifiedCandidates,
+    emailSignature: matchedSig?.signatureSnippet ?? null,
+    directPhone: matchedSig?.phones?.[0] ?? crawled.sitePhones[0] ?? null,
+    linkedinProfileUrl,
+    webSources: webSources.slice(0, 8),
   };
 }

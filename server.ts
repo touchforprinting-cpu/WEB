@@ -8,6 +8,7 @@ import {
   getConfiguredEngines,
 } from './src/server/aiProviders.ts';
 import {
+  findPersonCorporateEmail,
   runMaritimeIntelligenceSearch,
   verifyEmailsWithWebSearch,
 } from './src/server/maritimeSearch.ts';
@@ -111,6 +112,35 @@ app.post('/api/email/verify-batch', async (req, res) => {
     console.error('[Batch Verify Error]', errorObj?.message);
     res.status(500).json({
       error: errorObj?.message || 'فشل فحص البريد الإلكتروني',
+    });
+  }
+});
+
+app.post('/api/email/find-person', async (req, res) => {
+  try {
+    const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+    const companyOrDomain =
+      typeof req.body?.companyOrDomain === 'string' ? req.body.companyOrDomain.trim() : '';
+    const role = typeof req.body?.role === 'string' ? req.body.role.trim() : undefined;
+
+    if (!fullName || fullName.length < 3 || !companyOrDomain || companyOrDomain.length < 2) {
+      res.status(400).json({
+        error: 'يرجى إدخال الاسم الكامل واسم الشركة أو النطاق (Domain).',
+      });
+      return;
+    }
+
+    const data = await findPersonCorporateEmail({
+      fullName,
+      companyOrDomain,
+      role,
+    });
+    res.json(data);
+  } catch (err: unknown) {
+    const errorObj = err as { message?: string };
+    console.error('[Person Finder Error]', errorObj?.message);
+    res.status(500).json({
+      error: errorObj?.message || 'فشل البحث عن بريد الموظف',
     });
   }
 });
