@@ -1640,7 +1640,7 @@ CRITICAL RULES:
         });
 
         if (verification && sig?.signatureSnippet && typeof verification.confidenceScore === 'number') {
-          verification.confidenceScore = Math.min(99, verification.confidenceScore + 3);
+          verification.confidenceScore = Math.min(100, verification.confidenceScore + 3);
         }
       }
 

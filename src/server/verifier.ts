@@ -476,7 +476,7 @@ export async function verifySingleEmail(options: {
     } else if (verdict === 'domain_active_cited') {
       confidenceScore = Math.max(74, Math.min(confidenceScore, 89));
     } else if (verdict === 'verified_real') {
-      confidenceScore = Math.max(88, Math.min(confidenceScore, 99));
+      confidenceScore = 100;
     }
   } else {
     confidenceScore = smtpStatus === 'rejected' ? 8 : 0;

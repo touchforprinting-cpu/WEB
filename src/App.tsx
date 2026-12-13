@@ -1492,7 +1492,7 @@ export default function App() {
                             [
                               { id: 'all', ar: 'الكل', en: 'All' },
                               { id: 'mgmt_proc', ar: 'الإدارة والمشتريات', en: 'Mgmt & Procurement' },
-                              { id: 'verified', ar: 'موثق وحقيقي', en: 'Verified Real' },
+                              { id: 'verified', ar: 'إيميل رسمي 100%', en: 'Official Email 100%' },
                               { id: 'cited', ar: 'نشط ومذكور علناً', en: 'Active & Cited' },
                             ] as const
                           ).map((tab) => (

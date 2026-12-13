@@ -41,8 +41,7 @@ export function VerificationStatus({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 whitespace-nowrap">
           <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{lang === 'ar' ? 'موثق وحقيقي' : 'Verified Real'}</span>
-          {scoreSuffix}
+          <span>{lang === 'ar' ? 'إيميل رسمي 100%' : 'Official Email 100%'}</span>
         </span>
       );
     case 'domain_active_cited':
