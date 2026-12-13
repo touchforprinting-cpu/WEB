@@ -1493,7 +1493,7 @@ export function generatePersonEmailPermutations(
   if (!cleanDomain || !cleanDomain.includes('.')) return [];
 
   const cleanedName = fullName
-    .replace(/^(mr\.|ms\.|mrs\.|dr\.|eng\.|capt\.|captain)\s+/i, '')
+    .replace(/^(?:mr|ms|mrs|dr|eng|capt|captain)\.?\s+/i, '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/[^a-zA-Z\s-]/g, ' ')

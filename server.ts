@@ -8,6 +8,10 @@ import {
   getConfiguredEngines,
 } from './src/server/aiProviders.ts';
 import {
+  diagnoseB2bProviders,
+  getConfiguredB2bProviders,
+} from './src/server/b2bProviders.ts';
+import {
   findPersonCorporateEmail,
   runMaritimeIntelligenceSearch,
   verifyEmailsWithWebSearch,
@@ -26,7 +30,27 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.get('/api/engines', (_req, res) => {
-  res.json({ configured: getConfiguredEngines() });
+  res.json({
+    configured: getConfiguredEngines(),
+    b2bProviders: getConfiguredB2bProviders(),
+  });
+});
+
+app.get('/api/b2b/diagnostics', async (req, res) => {
+  try {
+    const rawDomain =
+      typeof req.query?.domain === 'string' && req.query.domain.trim()
+        ? req.query.domain.trim()
+        : 'oldendorff.com';
+    if (!/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(rawDomain)) {
+      res.status(400).json({ error: 'Invalid domain parameter' });
+      return;
+    }
+    const items = await diagnoseB2bProviders(rawDomain);
+    res.json({ domain: rawDomain, providers: items });
+  } catch {
+    res.status(500).json({ error: 'Diagnostics check failed' });
+  }
 });
 
 app.post('/api/maritime/search', async (req, res) => {

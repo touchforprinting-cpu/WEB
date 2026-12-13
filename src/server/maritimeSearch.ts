@@ -11,6 +11,12 @@ import {
   querySecondaryEngines,
 } from './aiProviders.ts';
 import {
+  type B2bDomainEnrichmentResult,
+  fetchAllB2bDomainIntel,
+  findPersonViaB2bProviders,
+  verifyEmailViaB2bProviders,
+} from './b2bProviders.ts';
+import {
   crawlCompanyWebsiteForEmails,
   detectCorporateEmailPattern,
   type EmailSignatureContext,
@@ -1101,7 +1107,7 @@ Tasks:
     }
   }
 
-  // Step 2: Multi-engine Live Website Crawl + PDF/vCard + DNS MX/SPF/DMARC + RDAP + crt.sh + Wayback + Bing + DuckDuckGo
+  // Step 2: Multi-engine Live Website Crawl + PDF/vCard + DNS MX/SPF/DMARC + RDAP + crt.sh + Wayback + Bing + DuckDuckGo + B2B Providers (Apollo/Hunter/Prospeo)
   const [
     crawlResult,
     domainHealth,
@@ -1111,6 +1117,7 @@ Tasks:
     rdapIntel,
     crtSubdomains,
     waybackIntel,
+    initialB2bIntel,
   ] = await Promise.all([
     resolvedWebsite
       ? crawlCompanyWebsiteForEmails(resolvedWebsite)
@@ -1145,6 +1152,14 @@ Tasks:
     resolvedDomain
       ? fetchWaybackDomainIntel(resolvedDomain)
       : Promise.resolve({ emails: [], signatures: [], phones: [], archivedUrls: [] }),
+    resolvedDomain
+      ? fetchAllB2bDomainIntel(resolvedDomain)
+      : Promise.resolve<B2bDomainEnrichmentResult>({
+          contacts: [],
+          companyPatch: {},
+          activeProviders: [],
+          sources: [],
+        }),
   ]);
 
   // Handle corporate domain redirects (e.g. pomaritime.com -> dpworld.com)
@@ -1482,16 +1497,18 @@ CRITICAL RULES:
 
   let activeCrawlResult = crawlResult;
   let finalWebsiteAligned = effectiveWebsite;
+  let b2bIntel = initialB2bIntel;
   if (
     finalOfficialDomain &&
     finalOfficialDomain !== effectiveDomain &&
     !AGGREGATOR_OR_NON_CORP_RE.test(finalOfficialDomain)
   ) {
     finalWebsiteAligned = `https://www.${finalOfficialDomain}`;
-    const [reCrawl, reBing, reSigBing] = await Promise.all([
+    const [reCrawl, reBing, reSigBing, reB2b] = await Promise.all([
       crawlCompanyWebsiteForEmails(finalWebsiteAligned),
       fetchBingWebSearch(`"@${finalOfficialDomain}" procurement OR chartering OR contact email`),
       fetchBingWebSearch(`"@${finalOfficialDomain}" "Tel" OR "Mobile" OR "Direct" OR "Regards" OR filetype:pdf`),
+      fetchAllB2bDomainIntel(finalOfficialDomain),
     ]);
     if (reCrawl.emails.length > 0 || reCrawl.crawledPages.length > 0) {
       activeCrawlResult = reCrawl;
@@ -1500,10 +1517,19 @@ CRITICAL RULES:
       }
       absorbSignatureContexts(Object.values(reCrawl.emailSignatures));
     }
+    if (reB2b.contacts.length > 0 || reB2b.activeProviders.length > 0) {
+      b2bIntel = reB2b;
+    }
     for (const e of [...reBing.emails, ...reSigBing.emails]) {
       webObservedEmails.add(e);
     }
     absorbSignatureContexts([...reBing.signatures, ...reSigBing.signatures]);
+  } else if (finalOfficialDomain && !resolvedDomain) {
+    b2bIntel = await fetchAllB2bDomainIntel(finalOfficialDomain);
+  }
+
+  for (const s of b2bIntel.sources) {
+    allSourcesMap.set(s.url, s);
   }
 
   const crawlEmailSet = new Set(activeCrawlResult.emails.map((e) => e.toLowerCase()));
@@ -1589,12 +1615,58 @@ CRITICAL RULES:
     }
   }
 
+  // Merge B2B Provider contacts (Apollo.io, Hunter.io, Prospeo.io)
+  const b2bObservedEmails = new Set<string>();
+  const b2bVerifiedEmails = new Set<string>();
+  for (const b2bContact of b2bIntel.contacts) {
+    if (b2bContact.email) {
+      b2bObservedEmails.add(b2bContact.email);
+      if (b2bContact.verified) b2bVerifiedEmails.add(b2bContact.email);
+    }
+
+    const matchingByName = rawContacts.find(
+      (rc) =>
+        rc.name &&
+        b2bContact.name &&
+        !b2bContact.name.includes('@') &&
+        rc.name.trim().toLowerCase() === b2bContact.name.trim().toLowerCase()
+    );
+
+    if (matchingByName) {
+      if (!matchingByName.email && b2bContact.email && !existingEmailSet.has(b2bContact.email)) {
+        matchingByName.email = b2bContact.email;
+        matchingByName.isInferredPattern = false;
+        existingEmailSet.add(b2bContact.email);
+      }
+      matchingByName.phone = matchingByName.phone || b2bContact.phone || null;
+      matchingByName.directPhone = matchingByName.directPhone || b2bContact.directPhone || null;
+      matchingByName.linkedinOrProfileUrl =
+        matchingByName.linkedinOrProfileUrl || b2bContact.linkedinUrl || null;
+      matchingByName.sourceNote = b2bContact.sourceNote;
+    } else if (!b2bContact.email || !existingEmailSet.has(b2bContact.email)) {
+      rawContacts.push({
+        name: b2bContact.name,
+        role: b2bContact.role,
+        department: b2bContact.department,
+        email: b2bContact.email,
+        isInferredPattern: false,
+        phone: b2bContact.phone ?? null,
+        directPhone: b2bContact.directPhone ?? null,
+        linkedinOrProfileUrl: b2bContact.linkedinUrl ?? null,
+        sourceUrl: b2bContact.sourceUrl ?? finalWebsiteAligned ?? resolvedWebsite,
+        sourceNote: b2bContact.sourceNote,
+      });
+      if (b2bContact.email) existingEmailSet.add(b2bContact.email);
+    }
+  }
+
   // Auto-detect corporate pattern from real observed emails (GetProspect-style pattern inference)
   const observedPatternMatch = detectCorporateEmailPattern(
-    [...activeCrawlResult.emails, ...Array.from(webObservedEmails)],
+    [...activeCrawlResult.emails, ...Array.from(webObservedEmails), ...Array.from(b2bObservedEmails)],
     finalOfficialDomain
   );
   const resolvedCorporatePattern =
+    b2bIntel.companyPatch.corporateEmailPattern ||
     observedPatternMatch?.patternDisplay ||
     parsed.company?.corporateEmailPattern ||
     (finalOfficialDomain ? `first.last@${finalOfficialDomain}` : null);
@@ -1742,9 +1814,23 @@ CRITICAL RULES:
   }
 
   const primarySitePhone =
-    activeCrawlResult.sitePhones[0] ?? rdapIntel.phones[0] ?? waybackIntel.phones[0] ?? null;
+    activeCrawlResult.sitePhones[0] ??
+    b2bIntel.companyPatch.phone ??
+    rdapIntel.phones[0] ??
+    waybackIntel.phones[0] ??
+    null;
+
+  const providerLabelMap = {
+    apollo: 'Apollo.io',
+    hunter: 'Hunter.io',
+    prospeo: 'Prospeo.io',
+  } as const;
+  for (const prov of b2bIntel.activeProviders) {
+    activeEngines.push(providerLabelMap[prov]);
+  }
 
   const osintToolsUsed = [
+    ...b2bIntel.activeProviders.map((p) => providerLabelMap[p]),
     'Website & Sitemap Crawler',
     'PDF / vCard Extractor',
     'DNS MX / SPF / DMARC + SMTP Probe',
@@ -1763,10 +1849,11 @@ CRITICAL RULES:
       let verification = null;
 
       if (emailClean) {
-        const isOnSite = crawlEmailSet.has(emailClean);
+        const isOnSite = crawlEmailSet.has(emailClean) || b2bVerifiedEmails.has(emailClean);
         const isCited =
           isOnSite ||
           webObservedEmails.has(emailClean) ||
+          b2bObservedEmails.has(emailClean) ||
           Boolean(sig) ||
           (geminiResult.usedGrounding && searchCorpusLower.includes(emailClean));
 
@@ -1836,23 +1923,28 @@ CRITICAL RULES:
     queryType: parsed.queryType ?? (parsed.vessel ? 'vessel' : 'company'),
     vessel: parsed.vessel ?? null,
     company: {
-      companyName: parsed.company?.companyName || query,
+      companyName: parsed.company?.companyName || b2bIntel.companyPatch.companyName || query,
       companyNameAr: parsed.company?.companyNameAr ?? null,
       officialWebsite:
         finalWebsiteAligned ?? parsed.company?.officialWebsite ?? resolvedWebsite,
       officialDomain: finalOfficialDomain,
-      headquarters: parsed.company?.headquarters ?? gleifIntel.hqCity ?? null,
-      country: parsed.company?.country ?? gleifIntel.country ?? null,
+      headquarters:
+        parsed.company?.headquarters ??
+        b2bIntel.companyPatch.headquarters ??
+        gleifIntel.hqCity ??
+        null,
+      country:
+        parsed.company?.country ?? b2bIntel.companyPatch.country ?? gleifIntel.country ?? null,
       fleetSummary: parsed.company?.fleetSummary ?? null,
       maritimeSector: parsed.company?.maritimeSector ?? null,
       corporateEmailPattern: resolvedCorporatePattern,
       overviewAr: parsed.company?.overviewAr ?? null,
-      overviewEn: parsed.company?.overviewEn ?? null,
+      overviewEn: parsed.company?.overviewEn ?? b2bIntel.companyPatch.overviewEn ?? null,
     },
     contacts: verifiedContacts,
     directCrawlEmails: activeCrawlResult.emails,
     crawledPages: activeCrawlResult.crawledPages,
-    groundingSources,
+    groundingSources: Array.from(allSourcesMap.values()).slice(0, 26),
     domainHealth: finalDomainHealth
       ? {
           domain: finalDomainHealth.domain,
@@ -1951,13 +2043,23 @@ export async function verifyEmailsWithWebSearch(params: {
     }
   }
 
+  const b2bVerifiedSet = new Set<string>();
+  await Promise.all(
+    uniqueEmails.slice(0, 5).map(async (email) => {
+      const signals = await verifyEmailViaB2bProviders(email);
+      if (signals.some((s) => s.valid)) {
+        b2bVerifiedSet.add(email);
+      }
+    })
+  );
+
   const results = await Promise.all(
     uniqueEmails.map((email) =>
       verifySingleEmail({
         email,
         targetDomain: params.targetDomain,
-        foundOnOfficialSite: siteMatchedSet.has(email),
-        citedInWebSearch: webCitedSet.has(email) || siteMatchedSet.has(email),
+        foundOnOfficialSite: siteMatchedSet.has(email) || b2bVerifiedSet.has(email),
+        citedInWebSearch: webCitedSet.has(email) || siteMatchedSet.has(email) || b2bVerifiedSet.has(email),
       })
     )
   );
@@ -2015,7 +2117,7 @@ export async function findPersonCorporateEmail(params: {
     };
   }
 
-  const [crawled, domainBing, personBing, linkedInBing, personDdg, waybackRes] =
+  const [crawled, domainBing, personBing, linkedInBing, personDdg, waybackRes, b2bPersonRes] =
     await Promise.all([
       crawlCompanyWebsiteForEmails(`https://${resolvedDomain}`),
       fetchBingWebSearch(
@@ -2029,10 +2131,21 @@ export async function findPersonCorporateEmail(params: {
       ),
       fetchDuckDuckGoSearch(`"${normalizeAscii(fullName)}" "@${resolvedDomain}"`),
       fetchWaybackDomainIntel(resolvedDomain),
+      findPersonViaB2bProviders(fullName, resolvedDomain),
     ]);
+
+  const b2bPersonEmails = b2bPersonRes.contacts
+    .map((c) => c.email)
+    .filter((e): e is string => Boolean(e));
+  const b2bPersonVerified = new Set(
+    b2bPersonRes.contacts
+      .filter((c) => c.email && c.verified)
+      .map((c) => c.email as string)
+  );
 
   const observedPool = Array.from(
     new Set([
+      ...b2bPersonEmails,
       ...crawled.emails,
       ...domainBing.emails,
       ...personBing.emails,
@@ -2058,11 +2171,17 @@ export async function findPersonCorporateEmail(params: {
     return nameTokens.length >= 2 && nameTokens.every((tok) => local.includes(tok));
   });
 
-  const allCandidates = Array.from(new Set([...directMatchedEmails, ...permutations])).slice(0, 6);
+  const allCandidates = Array.from(
+    new Set([...b2bPersonEmails, ...directMatchedEmails, ...permutations])
+  ).slice(0, 6);
 
-  const siteEmailSet = new Set(crawled.emails.map((e) => e.toLowerCase()));
+  const siteEmailSet = new Set([
+    ...crawled.emails.map((e) => e.toLowerCase()),
+    ...Array.from(b2bPersonVerified),
+  ]);
   const webEmailSet = new Set(
     [
+      ...b2bPersonEmails,
       ...domainBing.emails,
       ...personBing.emails,
       ...personDdg.emails,
@@ -2071,15 +2190,18 @@ export async function findPersonCorporateEmail(params: {
   );
 
   const verifiedCandidates = await Promise.all(
-    allCandidates.map((email) =>
-      verifySingleEmail({
+    allCandidates.map(async (email) => {
+      const b2bSignals =
+        b2bPersonVerified.has(email) ? [] : await verifyEmailViaB2bProviders(email);
+      const isB2bValid = b2bPersonVerified.has(email) || b2bSignals.some((s) => s.valid);
+      return verifySingleEmail({
         email,
         targetDomain: resolvedDomain,
-        foundOnOfficialSite: siteEmailSet.has(email),
-        citedInWebSearch: webEmailSet.has(email) || siteEmailSet.has(email),
-        isInferredPattern: !siteEmailSet.has(email) && !webEmailSet.has(email),
-      })
-    )
+        foundOnOfficialSite: siteEmailSet.has(email) || isB2bValid,
+        citedInWebSearch: webEmailSet.has(email) || siteEmailSet.has(email) || isB2bValid,
+        isInferredPattern: !siteEmailSet.has(email) && !webEmailSet.has(email) && !isB2bValid,
+      });
+    })
   );
 
   const sigMap = new Map<string, EmailSignatureContext>(
@@ -2101,6 +2223,11 @@ export async function findPersonCorporateEmail(params: {
   ]) {
     webSources.push({ title: r.title, url: r.url });
   }
+  for (const c of b2bPersonRes.contacts) {
+    if (c.sourceUrl) {
+      webSources.push({ title: `${c.provider.toUpperCase()} Match (${c.email})`, url: c.sourceUrl });
+    }
+  }
   for (const page of crawled.crawledPages.slice(0, 2)) {
     webSources.push({ title: `${resolvedDomain} (Official Site)`, url: page });
   }
@@ -2111,8 +2238,12 @@ export async function findPersonCorporateEmail(params: {
   verifiedCandidates.sort((a, b) => (b.confidenceScore ?? 0) - (a.confidenceScore ?? 0));
   const bestEmail = verifiedCandidates[0] ?? null;
   const matchedSig = bestEmail ? sigMap.get(bestEmail.email) : undefined;
+  const b2bPhone = b2bPersonRes.contacts.find((c) => c.directPhone || c.phone);
+  const b2bLinkedin = b2bPersonRes.contacts.find((c) => c.linkedinUrl)?.linkedinUrl;
   const linkedinProfileUrl =
-    linkedInBing.results.find((r) => /linkedin\.com\/in\//i.test(r.url))?.url ?? null;
+    b2bLinkedin ??
+    linkedInBing.results.find((r) => /linkedin\.com\/in\//i.test(r.url))?.url ??
+    null;
 
   return {
     fullName,
@@ -2123,7 +2254,12 @@ export async function findPersonCorporateEmail(params: {
     candidates: verifiedCandidates,
     emailSignature: matchedSig?.signatureSnippet ?? null,
     directPhone:
-      matchedSig?.phones?.[0] ?? crawled.sitePhones[0] ?? waybackRes.phones[0] ?? null,
+      b2bPhone?.directPhone ??
+      b2bPhone?.phone ??
+      matchedSig?.phones?.[0] ??
+      crawled.sitePhones[0] ??
+      waybackRes.phones[0] ??
+      null,
     linkedinProfileUrl,
     webSources: webSources.slice(0, 10),
   };
