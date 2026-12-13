@@ -112,6 +112,8 @@ export interface MaritimeSearchResponse {
     mxHosts: string[];
   } | null;
   activeEngines?: string[];
+  subdomains?: string[];
+  osintToolsUsed?: string[];
   searchedAt: string;
 }
 

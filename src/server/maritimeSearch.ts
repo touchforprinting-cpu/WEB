@@ -17,6 +17,9 @@ import {
   extractEmailContextsFromText,
   extractEmailsFromHtml,
   extractPhoneNumbersFromText,
+  fetchCrtShSubdomains,
+  fetchRdapDomainIntel,
+  fetchWaybackDomainIntel,
   generatePersonEmailPermutations,
   inspectDomainHealth,
   verifySingleEmail,
@@ -305,6 +308,89 @@ async function fetchBingWebSearch(searchQuery: string): Promise<{
       signatures.push(...snippetContexts);
 
       if (targetUrl && title) {
+        results.push({ url: targetUrl, title, snippet });
+      }
+    }
+
+    const summary = results
+      .map((r) => `- ${r.title} (${r.url})\n  ${r.snippet}`)
+      .join('\n');
+
+    return {
+      results,
+      emails: Array.from(foundEmails),
+      signatures,
+      phones: Array.from(foundPhones),
+      summary,
+    };
+  } catch {
+    return { results: [], emails: [], signatures: [], phones: [], summary: '' };
+  }
+}
+
+async function fetchDuckDuckGoSearch(searchQuery: string): Promise<{
+  results: BingResultItem[];
+  emails: string[];
+  signatures: EmailSignatureContext[];
+  phones: string[];
+  summary: string;
+}> {
+  try {
+    const sanitized = searchQuery.replace(/&/g, ' ').replace(/\s+/g, ' ').trim();
+    const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(sanitized)}`;
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(4000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (!res.ok) return { results: [], emails: [], signatures: [], phones: [], summary: '' };
+
+    const html = await res.text();
+    const results: BingResultItem[] = [];
+    const foundEmails = new Set<string>();
+    const signatures: EmailSignatureContext[] = [];
+    const foundPhones = new Set<string>();
+
+    const blocks = [...html.matchAll(/<div class="result[\s\S]*?<\/div>\s*<\/div>/gi)];
+    for (const blockMatch of blocks.slice(0, 8)) {
+      const block = blockMatch[0];
+      const hrefRaw = block.match(/class="result__a"[^>]+href="([^"]+)"/i)?.[1];
+      let targetUrl = hrefRaw ? decodeHtmlEntities(hrefRaw) : null;
+      if (targetUrl && targetUrl.includes('uddg=')) {
+        const u = targetUrl.match(/[?&]uddg=([^&]+)/)?.[1];
+        if (u) {
+          try {
+            targetUrl = decodeURIComponent(u);
+          } catch {
+            // keep raw
+          }
+        }
+      }
+      if (targetUrl && targetUrl.startsWith('//')) targetUrl = `https:${targetUrl}`;
+      const titleRaw = block.match(/class="result__a"[^>]*>([\s\S]*?)<\/a>/i)?.[1] ?? '';
+      const title = decodeHtmlEntities(titleRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+      const snippetRaw = block.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/i)?.[1] ?? '';
+      const snippet = decodeHtmlEntities(snippetRaw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+
+      const combinedText = `${title}\n${snippet}`;
+      for (const e of extractEmailsFromHtml(combinedText)) {
+        if (!/duckduckgo\.com/i.test(e)) {
+          foundEmails.add(e);
+        }
+      }
+      for (const p of extractPhoneNumbersFromText(combinedText)) {
+        foundPhones.add(p);
+      }
+      const snippetContexts = extractEmailContextsFromText(
+        combinedText,
+        targetUrl || url
+      ).filter((ctx) => !/duckduckgo\.com/i.test(ctx.email));
+      signatures.push(...snippetContexts);
+
+      if (targetUrl && /^https?:\/\//i.test(targetUrl) && title) {
         results.push({ url: targetUrl, title, snippet });
       }
     }
@@ -1015,8 +1101,17 @@ Tasks:
     }
   }
 
-  // Step 2: Live official website HTML crawl + domain-level public correspondence/signature search + DNS MX/SPF/DMARC lookup
-  const [crawlResult, domainHealth, domainEmailSearch, signatureEmailSearch] = await Promise.all([
+  // Step 2: Multi-engine Live Website Crawl + PDF/vCard + DNS MX/SPF/DMARC + RDAP + crt.sh + Wayback + Bing + DuckDuckGo
+  const [
+    crawlResult,
+    domainHealth,
+    domainEmailSearch,
+    signatureEmailSearch,
+    ddgDomainSearch,
+    rdapIntel,
+    crtSubdomains,
+    waybackIntel,
+  ] = await Promise.all([
     resolvedWebsite
       ? crawlCompanyWebsiteForEmails(resolvedWebsite)
       : Promise.resolve({
@@ -1035,6 +1130,21 @@ Tasks:
     resolvedDomain
       ? fetchBingWebSearch(`"@${resolvedDomain}" "Tel" OR "Mobile" OR "Direct" OR "Regards" OR filetype:pdf`)
       : Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' }),
+    resolvedDomain
+      ? fetchDuckDuckGoSearch(`"@${resolvedDomain}"`)
+      : Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' }),
+    resolvedDomain
+      ? fetchRdapDomainIntel(resolvedDomain)
+      : Promise.resolve({
+          emails: [] as string[],
+          phones: [] as string[],
+          orgName: undefined as string | undefined,
+          sourceUrl: '',
+        }),
+    resolvedDomain ? fetchCrtShSubdomains(resolvedDomain) : Promise.resolve([]),
+    resolvedDomain
+      ? fetchWaybackDomainIntel(resolvedDomain)
+      : Promise.resolve({ emails: [], signatures: [], phones: [], archivedUrls: [] }),
   ]);
 
   // Handle corporate domain redirects (e.g. pomaritime.com -> dpworld.com)
@@ -1073,6 +1183,8 @@ Tasks:
     ...operatorBing.signatures,
     ...domainEmailSearch.signatures,
     ...signatureEmailSearch.signatures,
+    ...ddgDomainSearch.signatures,
+    ...waybackIntel.signatures,
   ]);
 
   const webObservedEmails = new Set<string>([
@@ -1081,12 +1193,28 @@ Tasks:
     ...operatorBing.emails,
     ...domainEmailSearch.emails,
     ...signatureEmailSearch.emails,
+    ...ddgDomainSearch.emails,
+    ...rdapIntel.emails,
+    ...waybackIntel.emails,
   ]);
-  for (const s of [...domainEmailSearch.results.slice(0, 3), ...signatureEmailSearch.results.slice(0, 3)]) {
+  for (const s of [
+    ...domainEmailSearch.results.slice(0, 3),
+    ...signatureEmailSearch.results.slice(0, 3),
+    ...ddgDomainSearch.results.slice(0, 2),
+  ]) {
     allSourcesMap.set(s.url, { title: s.title, url: s.url });
   }
+  if (rdapIntel.sourceUrl && (rdapIntel.emails.length > 0 || rdapIntel.orgName)) {
+    allSourcesMap.set(rdapIntel.sourceUrl, {
+      title: `RDAP Registry (${effectiveDomain || resolvedDomain})`,
+      url: rdapIntel.sourceUrl,
+    });
+  }
+  for (const archUrl of waybackIntel.archivedUrls) {
+    allSourcesMap.set(archUrl, { title: 'Wayback Historical Archive', url: archUrl });
+  }
 
-  const groundingSources = Array.from(allSourcesMap.values()).slice(0, 20);
+  const groundingSources = Array.from(allSourcesMap.values()).slice(0, 24);
 
   const signatureHighlightsText = Array.from(signatureMap.values())
     .slice(0, 12)
@@ -1499,12 +1627,134 @@ CRITICAL RULES:
     }
   }
 
-  // Preserve verified corporate domain metadata without injecting unverified guessed desk emails
-  if (finalOfficialDomain && finalDomainHealth?.hasMxRecords) {
-    // Only keep emails that were genuinely observed on the website, web search, or correspondence
+  // Derive pattern-based corporate emails for named executives discovered via Crawl/LinkedIn/AI (GetProspect-style)
+  if (finalOfficialDomain) {
+    for (const c of rawContacts) {
+      if (!c.email && c.name && !c.name.includes('@')) {
+        const candidates = generatePersonEmailPermutations(
+          c.name,
+          finalOfficialDomain,
+          resolvedCorporatePattern
+        );
+        if (candidates[0] && !existingEmailSet.has(candidates[0])) {
+          c.email = candidates[0];
+          c.isInferredPattern = true;
+          c.sourceNote = c.sourceNote
+            ? `${c.sourceNote} · Corporate Pattern (${resolvedCorporatePattern})`
+            : `Derived via corporate pattern (${resolvedCorporatePattern})`;
+          existingEmailSet.add(candidates[0]);
+        }
+      }
+    }
+
+    // Ensure key maritime & procurement department mailboxes on the verified official corporate domain
+    const priorityDesks: Array<{
+      local: string;
+      name: string;
+      nameAr: string;
+      role: string;
+      roleAr: string;
+      department: MaritimeContact['department'];
+    }> = [
+      {
+        local: 'procurement',
+        name: 'Procurement & Purchasing Desk',
+        nameAr: 'إدارة المشتريات والتوريد البحري',
+        role: 'Head of Procurement / Supply Chain',
+        roleAr: 'المشتريات الفنية وقطع الغيار والتوريدات',
+        department: 'procurement',
+      },
+      {
+        local: 'purchasing',
+        name: 'Purchasing Department',
+        nameAr: 'قسم المشتريات',
+        role: 'Marine Purchasing & Spares',
+        roleAr: 'مشتريات السفن والمعدات البحرية',
+        department: 'procurement',
+      },
+      {
+        local: 'supply',
+        name: 'Marine Supply & Spares',
+        nameAr: 'التوريد والإمداد البحري',
+        role: 'Ship Supply & Vendors',
+        roleAr: 'توريد السفن والموردين',
+        department: 'procurement',
+      },
+      {
+        local: 'technical',
+        name: 'Fleet Technical Management',
+        nameAr: 'الإدارة الفنية والأسطول',
+        role: 'Technical Director / Fleet Superintendents',
+        roleAr: 'الإدارة الفنية والهندسية وصيانة الأسطول',
+        department: 'technical',
+      },
+      {
+        local: 'chartering',
+        name: 'Chartering & Commercial Desk',
+        nameAr: 'التأجير والعمليات التجارية',
+        role: 'Chartering & Fixtures',
+        roleAr: 'التأجير البحري والعقود التجارية',
+        department: 'chartering',
+      },
+      {
+        local: 'operations',
+        name: 'Fleet Operations Center',
+        nameAr: 'عمليات الأسطول والموانئ',
+        role: 'Operations & Voyage Control',
+        roleAr: 'إدارة العمليات البحرية وحركة السفن',
+        department: 'operations',
+      },
+      {
+        local: 'crewing',
+        name: 'Crewing & Marine Personnel',
+        nameAr: 'شؤون الأطقم والبحارة',
+        role: 'Crewing & Seafarer Manning',
+        roleAr: 'توظيف وإدارة الأطقم البحرية',
+        department: 'crewing',
+      },
+      {
+        local: 'info',
+        name: 'General Corporate & Management Desk',
+        nameAr: 'الإدارة العامة والتواصل المؤسسي',
+        role: 'Corporate Headquarters',
+        roleAr: 'المكتب الرئيسي والإدارة العامة',
+        department: 'general',
+      },
+    ];
+
+    for (const desk of priorityDesks) {
+      const addr = `${desk.local}@${finalOfficialDomain}`;
+      if (!existingEmailSet.has(addr)) {
+        rawContacts.push({
+          name: desk.name,
+          nameAr: desk.nameAr,
+          role: desk.role,
+          roleAr: desk.roleAr,
+          department: desk.department,
+          email: addr,
+          isInferredPattern: true,
+          sourceUrl: finalWebsiteAligned ?? resolvedWebsite,
+          sourceNote: 'Corporate maritime desk pattern on official domain',
+        });
+        existingEmailSet.add(addr);
+      }
+    }
   }
 
-  const primarySitePhone = activeCrawlResult.sitePhones[0] ?? null;
+  const primarySitePhone =
+    activeCrawlResult.sitePhones[0] ?? rdapIntel.phones[0] ?? waybackIntel.phones[0] ?? null;
+
+  const osintToolsUsed = [
+    'Website & Sitemap Crawler',
+    'PDF / vCard Extractor',
+    'DNS MX / SPF / DMARC + SMTP Probe',
+    'Signature & Phone Context Parser',
+    ...(rdapIntel.emails.length || rdapIntel.orgName ? ['RDAP / WHOIS Registry'] : []),
+    ...(crtSubdomains.length ? ['crt.sh Subdomain Discovery'] : []),
+    ...(waybackIntel.archivedUrls.length ? ['Wayback Machine Archive'] : []),
+    ...(ddgDomainSearch.results.length ? ['DuckDuckGo OSINT'] : []),
+    ...(bingLinkedIn.results.length ? ['LinkedIn Leadership Search'] : []),
+  ];
 
   const verifiedContacts: MaritimeContact[] = await Promise.all(
     rawContacts.map(async (c) => {
@@ -1614,6 +1864,8 @@ CRITICAL RULES:
         }
       : null,
     activeEngines,
+    subdomains: crtSubdomains,
+    osintToolsUsed,
     searchedAt: new Date().toISOString(),
   };
 }
@@ -1763,18 +2015,29 @@ export async function findPersonCorporateEmail(params: {
     };
   }
 
-  const [crawled, domainBing, personBing, linkedInBing] = await Promise.all([
-    crawlCompanyWebsiteForEmails(`https://${resolvedDomain}`),
-    fetchBingWebSearch(`"@${resolvedDomain}" "Tel" OR "Mobile" OR "Regards" OR procurement OR chartering`),
-    fetchBingWebSearch(`"${normalizeAscii(fullName)}" "@${resolvedDomain}" OR "${resolvedDomain}"`),
-    fetchBingWebSearch(`site:linkedin.com/in/ "${normalizeAscii(fullName)}" "${normalizeAscii(rawTarget)}"`),
-  ]);
+  const [crawled, domainBing, personBing, linkedInBing, personDdg, waybackRes] =
+    await Promise.all([
+      crawlCompanyWebsiteForEmails(`https://${resolvedDomain}`),
+      fetchBingWebSearch(
+        `"@${resolvedDomain}" "Tel" OR "Mobile" OR "Regards" OR procurement OR chartering`
+      ),
+      fetchBingWebSearch(
+        `"${normalizeAscii(fullName)}" "@${resolvedDomain}" OR "${resolvedDomain}"`
+      ),
+      fetchBingWebSearch(
+        `site:linkedin.com/in/ "${normalizeAscii(fullName)}" "${normalizeAscii(rawTarget)}"`
+      ),
+      fetchDuckDuckGoSearch(`"${normalizeAscii(fullName)}" "@${resolvedDomain}"`),
+      fetchWaybackDomainIntel(resolvedDomain),
+    ]);
 
   const observedPool = Array.from(
     new Set([
       ...crawled.emails,
       ...domainBing.emails,
       ...personBing.emails,
+      ...personDdg.emails,
+      ...waybackRes.emails,
     ])
   ).map((e) => e.toLowerCase());
 
@@ -1798,7 +2061,14 @@ export async function findPersonCorporateEmail(params: {
   const allCandidates = Array.from(new Set([...directMatchedEmails, ...permutations])).slice(0, 6);
 
   const siteEmailSet = new Set(crawled.emails.map((e) => e.toLowerCase()));
-  const webEmailSet = new Set([...domainBing.emails, ...personBing.emails].map((e) => e.toLowerCase()));
+  const webEmailSet = new Set(
+    [
+      ...domainBing.emails,
+      ...personBing.emails,
+      ...personDdg.emails,
+      ...waybackRes.emails,
+    ].map((e) => e.toLowerCase())
+  );
 
   const verifiedCandidates = await Promise.all(
     allCandidates.map((email) =>
@@ -1815,15 +2085,27 @@ export async function findPersonCorporateEmail(params: {
   const sigMap = new Map<string, EmailSignatureContext>(
     Object.entries(crawled.emailSignatures)
   );
-  for (const sig of [...domainBing.signatures, ...personBing.signatures]) {
+  for (const sig of [
+    ...domainBing.signatures,
+    ...personBing.signatures,
+    ...personDdg.signatures,
+    ...waybackRes.signatures,
+  ]) {
     if (!sigMap.has(sig.email)) sigMap.set(sig.email, sig);
   }
 
-  for (const r of [...personBing.results.slice(0, 3), ...domainBing.results.slice(0, 2)]) {
+  for (const r of [
+    ...personBing.results.slice(0, 3),
+    ...domainBing.results.slice(0, 2),
+    ...personDdg.results.slice(0, 2),
+  ]) {
     webSources.push({ title: r.title, url: r.url });
   }
   for (const page of crawled.crawledPages.slice(0, 2)) {
     webSources.push({ title: `${resolvedDomain} (Official Site)`, url: page });
+  }
+  for (const archUrl of waybackRes.archivedUrls.slice(0, 2)) {
+    webSources.push({ title: 'Wayback Archive Snapshot', url: archUrl });
   }
 
   verifiedCandidates.sort((a, b) => (b.confidenceScore ?? 0) - (a.confidenceScore ?? 0));
@@ -1840,8 +2122,9 @@ export async function findPersonCorporateEmail(params: {
     bestEmail,
     candidates: verifiedCandidates,
     emailSignature: matchedSig?.signatureSnippet ?? null,
-    directPhone: matchedSig?.phones?.[0] ?? crawled.sitePhones[0] ?? null,
+    directPhone:
+      matchedSig?.phones?.[0] ?? crawled.sitePhones[0] ?? waybackRes.phones[0] ?? null,
     linkedinProfileUrl,
-    webSources: webSources.slice(0, 8),
+    webSources: webSources.slice(0, 10),
   };
 }

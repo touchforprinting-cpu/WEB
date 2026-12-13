@@ -489,7 +489,7 @@ export default function App() {
   }, [result, verdictFilter, deptFilter, contactSearch]);
 
   const stats = useMemo(() => {
-    if (!result) return { total: 0, verified: 0, cited: 0, managers: 0 };
+    if (!result) return { total: 0, verified: 0, cited: 0, withEmail: 0, managers: 0 };
     const verified = result.contacts.filter(
       (c) => c.verification?.verdict === 'verified_real'
     ).length;
@@ -498,11 +498,13 @@ export default function App() {
         c.verification?.verdict === 'verified_real' ||
         c.verification?.verdict === 'domain_active_cited'
     ).length;
+    const withEmail = result.contacts.filter((c) => Boolean(c.email)).length;
     const managers = result.contacts.filter((c) => !c.verification?.isRoleBased).length;
     return {
       total: result.contacts.length,
       verified,
       cited,
+      withEmail,
       managers,
     };
   }, [result]);
@@ -1417,10 +1419,10 @@ export default function App() {
 
                       <div className="p-3.5">
                         <div className="text-slate-500">
-                          {lang === 'ar' ? 'إيميلات موثقة ومذكورة' : 'Verified / Cited Emails'}
+                          {lang === 'ar' ? 'الإيميلات المكتشفة' : 'Discovered Emails'}
                         </div>
                         <div className="text-sm font-bold text-emerald-700 mt-1 tabular-nums">
-                          {stats.cited}{' '}
+                          {stats.withEmail}{' '}
                           <span className="text-xs text-slate-500 font-normal">
                             {lang === 'ar' ? `من أصل ${stats.total}` : `of ${stats.total} contacts`}
                           </span>
@@ -1442,20 +1444,20 @@ export default function App() {
                     </div>
                   </section>
 
-                  {/* Contacts & Email Verification Data Grid */}
+                  {/* Contacts & Discovered Emails Grid */}
                   <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
                     <div className="p-4 sm:p-5 border-b border-slate-200 space-y-4">
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <h3 className="text-base font-semibold text-slate-900">
                             {lang === 'ar'
-                              ? 'جهات الاتصال والإيميلات المكتشفة والمفحوصة'
-                              : 'Discovered & Verified Contacts'}
+                              ? 'جهات الاتصال والإيميلات المكتشفة'
+                              : 'Discovered Contacts & Corporate Emails'}
                           </h3>
                           <p className="text-xs text-slate-500 mt-0.5">
                             {lang === 'ar'
-                              ? 'اضغط على "تقرير السيرفر" أمام أي بريد للاطلاع على سجلات DNS/MX ونتيجة فحص الواقعية.'
-                              : 'Click Inspect on any row to view DNS MX records, SMTP checks, and citation evidence.'}
+                              ? 'تم استخراج الإيميلات من الموقع الرسمي وملفات PDF وبطاقات الاتصال وسجلات الأرشيف وأنماط النطاق.'
+                              : 'Emails extracted from official pages, PDFs, vCards, archives, signatures, and corporate domain patterns.'}
                           </p>
                         </div>
 
@@ -1644,7 +1646,7 @@ export default function App() {
                                       )}
                                   </div>
 
-                                  {contact.verification && (
+                                  {(contact.emailSignature || contact.directPhone || contact.phone || contact.verification) && (
                                     <button
                                       type="button"
                                       onClick={() => setInspectedContact(contact)}
@@ -1652,11 +1654,11 @@ export default function App() {
                                     >
                                       {contact.emailSignature
                                         ? lang === 'ar'
-                                          ? 'التوقيع والفحص'
-                                          : 'Signature & Inspect'
+                                          ? 'عرض التوقيع'
+                                          : 'View Signature'
                                         : lang === 'ar'
-                                          ? 'تقرير السيرفر'
-                                          : 'Inspect'}
+                                          ? 'التفاصيل'
+                                          : 'Details'}
                                     </button>
                                   )}
                                 </div>
@@ -1680,7 +1682,7 @@ export default function App() {
                                 {lang === 'ar' ? 'الهاتف / المصدر' : 'Phone / Source'}
                               </th>
                               <th className="py-3 px-4 text-end">
-                                {lang === 'ar' ? 'الفحص' : 'Inspect'}
+                                {lang === 'ar' ? 'التفاصيل' : 'Details'}
                               </th>
                             </tr>
                           </thead>
@@ -1801,7 +1803,7 @@ export default function App() {
                                   </td>
 
                                   <td className="py-3.5 px-4 text-end">
-                                    {contact.verification ? (
+                                    {contact.emailSignature || contact.directPhone || contact.phone || contact.verification ? (
                                       <button
                                         type="button"
                                         onClick={() => setInspectedContact(contact)}
@@ -1809,11 +1811,11 @@ export default function App() {
                                       >
                                         {contact.emailSignature
                                           ? lang === 'ar'
-                                            ? 'التوقيع والفحص'
-                                            : 'Signature & Inspect'
+                                            ? 'عرض التوقيع'
+                                            : 'View Signature'
                                           : lang === 'ar'
-                                            ? 'تقرير السيرفر'
-                                            : 'Inspect'}
+                                            ? 'التفاصيل'
+                                            : 'Details'}
                                       </button>
                                     ) : (
                                       <span className="text-xs text-slate-300">—</span>
@@ -1829,17 +1831,49 @@ export default function App() {
                     )}
                   </section>
 
-                  {/* Grounding Citations & Crawled Pages */}
-                  {(result.groundingSources.length > 0 || result.crawledPages.length > 0) && (
+                  {/* Grounding Citations, OSINT Tools & Subdomains */}
+                  {(result.groundingSources.length > 0 ||
+                    result.crawledPages.length > 0 ||
+                    (result.subdomains && result.subdomains.length > 0)) && (
                     <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-6 space-y-4">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                        <ShieldCheck className="w-4 h-4 text-cyan-800" />
-                        <span>
-                          {lang === 'ar'
-                            ? 'المصادر الحية التي تم الاستناد إليها في التحقق'
-                            : 'Live Verification & Search Grounding Sources'}
-                        </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                          <ShieldCheck className="w-4 h-4 text-cyan-800" />
+                          <span>
+                            {lang === 'ar'
+                              ? 'الأدوات والمصادر الحية التي تم الاستناد إليها في البحث'
+                              : 'Active Discovery Tools & Live Sources'}
+                          </span>
+                        </div>
+                        {result.osintToolsUsed && result.osintToolsUsed.length > 0 && (
+                          <div className="text-[11px] text-slate-500" dir="ltr">
+                            {result.osintToolsUsed.join(' · ')}
+                          </div>
+                        )}
                       </div>
+
+                      {result.subdomains && result.subdomains.length > 0 && (
+                        <div className="bg-slate-50 border border-slate-200 rounded-md p-3 space-y-1.5 text-xs">
+                          <div className="font-semibold text-slate-700">
+                            {lang === 'ar'
+                              ? 'النطاقات الفرعية المكتشفة للشركة (crt.sh):'
+                              : 'Discovered Corporate Subdomains (crt.sh):'}
+                          </div>
+                          <div className="flex flex-wrap gap-2" dir="ltr">
+                            {result.subdomains.map((sub) => (
+                              <a
+                                key={sub}
+                                href={`https://${sub}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-mono text-cyan-900 hover:underline bg-white border border-slate-200 px-2 py-0.5 rounded"
+                              >
+                                {sub}
+                              </a>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {result.groundingSources.length > 0 && (
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">

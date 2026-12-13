@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import zlib from 'node:zlib';
 import type {
   EmailVerificationResult,
   SmtpProbeStatus,
@@ -842,72 +843,230 @@ function htmlToCleanText(rawHtml: string): string {
     .trim();
 }
 
-async function fetchHtmlPage(url: string): Promise<{ finalUrl: string; html: string } | null> {
+function extractTextFromPdfBuffer(buf: Buffer): string {
+  const chunks: string[] = [];
+  const latin = buf.toString('latin1');
+
+  // Extract explicit mailto / URI annotations in PDF objects
+  for (const m of latin.matchAll(/\/URI\s*\(([^)]{4,180})\)/gi)) {
+    chunks.push(m[1]);
+  }
+
+  // Extract readable ASCII text fragments directly
+  const asciiMatches = latin.match(/[A-Za-z0-9@._+:/()\-,\s]{6,200}/g) ?? [];
+  chunks.push(...asciiMatches.slice(0, 400));
+
+  // Inflate FlateDecode compressed PDF content streams to read embedded text
+  const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let count = 0;
+  for (const match of latin.matchAll(streamRegex)) {
+    if (count >= 25) break;
+    count++;
+    const rawStream = match[1];
+    if (!rawStream || rawStream.length > 350_000) continue;
+    try {
+      const startOffset = latin.indexOf(rawStream, match.index);
+      if (startOffset < 0) continue;
+      const inflated = zlib.inflateSync(
+        buf.subarray(startOffset, startOffset + rawStream.length)
+      );
+      const text = inflated.toString('utf8');
+      const readable = text.match(/[A-Za-z0-9@._+:/()\-,\s]{4,200}/g) ?? [];
+      chunks.push(...readable.slice(0, 150));
+    } catch {
+      // ignore non-deflate or malformed PDF streams
+    }
+  }
+
+  return chunks.join('\n').slice(0, 120_000);
+}
+
+function parseVcardToHtmlAndContext(
+  vcfText: string,
+  pageUrl: string
+): { html: string; context?: EmailSignatureContext } {
+  const fn = vcfText.match(/^FN[^:]*:(.+)$/im)?.[1]?.trim();
+  const title = vcfText.match(/^TITLE[^:]*:(.+)$/im)?.[1]?.trim();
+  const org = vcfText.match(/^ORG[^:]*:(.+)$/im)?.[1]?.replace(/;/g, ' ').trim();
+  const emails = [...vcfText.matchAll(/^EMAIL[^:]*:([^\r\n]+)$/gim)]
+    .map((m) => m[1].trim().toLowerCase())
+    .filter((e) => isCleanExtractedEmail(e));
+  const phones = [...vcfText.matchAll(/^TEL[^:]*:([^\r\n]+)$/gim)]
+    .map((m) => normalizePhone(m[1]))
+    .filter((p) => isPlausiblePhoneNumber(p));
+
+  const primaryEmail = emails[0];
+  const snippetLines = [
+    fn,
+    title,
+    org,
+    primaryEmail,
+    ...phones.slice(0, 2).map((p) => `Tel: ${p}`),
+  ].filter((v): v is string => Boolean(v));
+
+  const html = `<pre>${snippetLines.join('\n')}</pre>`;
+  if (!primaryEmail) return { html };
+
+  return {
+    html,
+    context: {
+      email: primaryEmail,
+      signatureSnippet: snippetLines.join('\n'),
+      phones: phones.slice(0, 3),
+      extractedName: fn,
+      extractedRole: title,
+      pageUrl,
+    },
+  };
+}
+
+async function fetchHtmlPage(url: string): Promise<{
+  finalUrl: string;
+  html: string;
+  vcardContext?: EmailSignatureContext;
+  isPdf?: boolean;
+} | null> {
   try {
     const res = await fetch(url, {
       method: 'GET',
       redirect: 'follow',
-      signal: AbortSignal.timeout(3800),
+      signal: AbortSignal.timeout(4000),
       headers: {
         'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Mozilla/5.0 (Windows NT 10.0; Win64; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf;q=0.8,text/vcard;q=0.8,*/*;q=0.5',
         'Accept-Language': 'en-US,en;q=0.9,ar;q=0.8',
       },
     });
     if (!res.ok) return null;
-    const contentType = res.headers.get('content-type') ?? '';
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const finalUrl = res.url || url;
+
+    if (contentType.includes('application/pdf') || /\.pdf(\?|$)/i.test(finalUrl)) {
+      const arrayBuf = await res.arrayBuffer();
+      if (arrayBuf.byteLength > 2_600_000) return null;
+      const pdfText = extractTextFromPdfBuffer(Buffer.from(arrayBuf));
+      return { finalUrl, html: pdfText, isPdf: true };
+    }
+
+    if (
+      contentType.includes('vcard') ||
+      contentType.includes('x-vcard') ||
+      /\.vcf(\?|$)/i.test(finalUrl)
+    ) {
+      const vcfText = await res.text();
+      const parsed = parseVcardToHtmlAndContext(vcfText, finalUrl);
+      return { finalUrl, html: parsed.html, vcardContext: parsed.context };
+    }
+
     if (!contentType.includes('text/html') && !contentType.includes('text/plain')) {
       return null;
     }
     const html = await res.text();
-    return { finalUrl: res.url || url, html };
+    return { finalUrl, html };
   } catch {
     return null;
   }
 }
 
-async function discoverUrlsFromSitemap(origin: string): Promise<string[]> {
+async function discoverRobotsAndWellKnown(origin: string): Promise<{
+  sitemaps: string[];
+  emails: string[];
+  crawledUrls: string[];
+}> {
+  const sitemaps: string[] = [];
+  const emails = new Set<string>();
+  const crawledUrls: string[] = [];
+
+  await Promise.allSettled([
+    (async () => {
+      const res = await fetch(`${origin}/robots.txt`, {
+        signal: AbortSignal.timeout(2500),
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+      });
+      if (!res.ok) return;
+      const text = await res.text();
+      for (const m of text.matchAll(/^Sitemap:\s*(https?:\/\/\S+)/gim)) {
+        sitemaps.push(m[1].trim());
+      }
+    })(),
+    (async () => {
+      for (const path of ['/.well-known/security.txt', '/security.txt', '/humans.txt']) {
+        const res = await fetch(`${origin}${path}`, {
+          signal: AbortSignal.timeout(2200),
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        if (!res.ok) continue;
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase();
+        if (!ct.includes('text/plain')) continue;
+        const text = await res.text();
+        if (text.length > 20_000) continue;
+        const extracted = extractEmailsFromHtml(text);
+        if (extracted.length > 0) {
+          crawledUrls.push(`${origin}${path}`);
+          for (const e of extracted) emails.add(e);
+        }
+      }
+    })(),
+  ]);
+
+  return { sitemaps, emails: Array.from(emails), crawledUrls };
+}
+
+async function discoverUrlsFromSitemap(
+  origin: string,
+  extraSitemapUrls: string[] = []
+): Promise<string[]> {
   const discovered: string[] = [];
   const relevantPattern =
-    /contact|legal|imprint|impressum|procure|purchas|suppl|vendor|isupplier|manage|exec|leader|board|director|officer|team|global-network|office|charter|ship-management|fleet|investor|media|press|about/i;
+    /contact|legal|imprint|impressum|procure|purchas|suppl|vendor|isupplier|manage|exec|leader|board|director|officer|team|global-network|office|charter|ship-management|fleet|investor|media|press|about|\.pdf|\.vcf/i;
 
-  try {
-    const res = await fetch(`${origin}/sitemap.xml`, {
-      signal: AbortSignal.timeout(3000),
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    if (!res.ok) return [];
-    const xml = await res.text();
-    const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/gi)].map((m) => m[1].trim());
+  const sitemapRoots = Array.from(
+    new Set([`${origin}/sitemap.xml`, ...extraSitemapUrls])
+  ).slice(0, 3);
 
-    const subSitemaps = locs.filter((u) => u.endsWith('.xml'));
-    const directUrls = locs.filter((u) => !u.endsWith('.xml') && relevantPattern.test(u));
-    discovered.push(...directUrls.slice(0, 12));
+  await Promise.allSettled(
+    sitemapRoots.map(async (sitemapUrl) => {
+      try {
+        const res = await fetch(sitemapUrl, {
+          signal: AbortSignal.timeout(3000),
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        if (!res.ok) return;
+        const xml = await res.text();
+        const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/gi)].map((m) => m[1].trim());
 
-    if (subSitemaps.length > 0 && discovered.length < 8) {
-      const priorityMaps = subSitemaps
-        .filter((u) => /page|legal|main|corporate|about|contact|en/i.test(u))
-        .slice(0, 2);
-      await Promise.allSettled(
-        priorityMaps.map(async (subUrl) => {
-          const subRes = await fetch(subUrl, {
-            signal: AbortSignal.timeout(2500),
-            headers: { 'User-Agent': 'Mozilla/5.0' },
-          });
-          if (!subRes.ok) return;
-          const subXml = await subRes.text();
-          const subLocs = [...subXml.matchAll(/<loc>([^<]+)<\/loc>/gi)]
-            .map((m) => m[1].trim())
-            .filter((u) => !u.endsWith('.xml') && relevantPattern.test(u));
-          discovered.push(...subLocs.slice(0, 8));
-        })
-      );
-    }
-  } catch {
-    // ignore missing sitemap
-  }
-  return Array.from(new Set(discovered)).slice(0, 12);
+        const subSitemaps = locs.filter((u) => u.endsWith('.xml'));
+        const directUrls = locs.filter((u) => !u.endsWith('.xml') && relevantPattern.test(u));
+        discovered.push(...directUrls.slice(0, 12));
+
+        if (subSitemaps.length > 0 && discovered.length < 10) {
+          const priorityMaps = subSitemaps
+            .filter((u) => /page|legal|main|corporate|about|contact|en/i.test(u))
+            .slice(0, 2);
+          await Promise.allSettled(
+            priorityMaps.map(async (subUrl) => {
+              const subRes = await fetch(subUrl, {
+                signal: AbortSignal.timeout(2500),
+                headers: { 'User-Agent': 'Mozilla/5.0' },
+              });
+              if (!subRes.ok) return;
+              const subXml = await subRes.text();
+              const subLocs = [...subXml.matchAll(/<loc>([^<]+)<\/loc>/gi)]
+                .map((m) => m[1].trim())
+                .filter((u) => !u.endsWith('.xml') && relevantPattern.test(u));
+              discovered.push(...subLocs.slice(0, 8));
+            })
+          );
+        }
+      } catch {
+        // ignore missing sitemap
+      }
+    })
+  );
+
+  return Array.from(new Set(discovered)).slice(0, 14);
 }
 
 export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<{
@@ -975,7 +1134,11 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
   }
 
   const activeOrigin = homePage ? new URL(homePage.finalUrl).origin : baseUrl.origin;
-  const sitemapUrls = await discoverUrlsFromSitemap(activeOrigin);
+  const robotsInfo = await discoverRobotsAndWellKnown(activeOrigin);
+  for (const e of robotsInfo.emails) foundEmails.add(e);
+  for (const u of robotsInfo.crawledUrls) crawledPages.push(u);
+
+  const sitemapUrls = await discoverUrlsFromSitemap(activeOrigin, robotsInfo.sitemaps);
 
   const targetUrls = new Set<string>(sitemapUrls);
   const fallbackPaths = [
@@ -1018,8 +1181,10 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     );
     let addedDynamic = 0;
     for (const href of hrefMatches) {
-      if (addedDynamic >= 10) break;
+      if (addedDynamic >= 14) break;
+      const isDocCard = /\.(pdf|vcf)(\?|$)/i.test(href);
       if (
+        !isDocCard &&
         !/contact|imprint|impressum|legal|procure|purchas|suppl|vendor|office|location|team|leadership|management|board|about|charter|crew|fleet|press|media/i.test(
           href
         )
@@ -1042,15 +1207,20 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     }
   }
 
-  // 2. Crawl discovered + sitemap + fallback subpages in parallel
-  const subUrls = Array.from(targetUrls).slice(0, 16);
+  // 2. Crawl discovered + sitemap + fallback subpages + PDF/vCard assets in parallel
+  const subUrls = Array.from(targetUrls).slice(0, 18);
   await Promise.allSettled(
     subUrls.map(async (url) => {
       const page = await fetchHtmlPage(url);
       if (!page) return;
       crawledPages.push(page.finalUrl);
+      if (page.vcardContext) {
+        foundEmails.add(page.vcardContext.email);
+        for (const p of page.vcardContext.phones) sitePhones.add(p);
+        emailSignatures.set(page.vcardContext.email, page.vcardContext);
+      }
       absorbPageExtraction(page.html, page.finalUrl);
-      const cleanText = htmlToCleanText(page.html);
+      const cleanText = page.isPdf ? page.html : htmlToCleanText(page.html);
       for (const p of extractPhoneNumbersFromText(cleanText)) {
         sitePhones.add(p);
       }
@@ -1061,14 +1231,194 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
   );
 
   return {
-    emails: Array.from(foundEmails).slice(0, 50),
+    emails: Array.from(foundEmails).slice(0, 60),
     emailSignatures: Object.fromEntries(emailSignatures),
-    sitePhones: Array.from(sitePhones).slice(0, 12),
+    sitePhones: Array.from(sitePhones).slice(0, 14),
     crawledPages: Array.from(new Set(crawledPages)),
     pageTextHighlights: textSnippets.join('\n\n').slice(0, 18000),
     finalWebsiteUrl: homePage?.finalUrl ?? null,
     siteSummary,
   };
+}
+
+export async function fetchRdapDomainIntel(domain: string): Promise<{
+  emails: string[];
+  phones: string[];
+  registrar?: string;
+  orgName?: string;
+  sourceUrl: string;
+}> {
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, '');
+  const sourceUrl = `https://rdap.org/domain/${encodeURIComponent(cleanDomain)}`;
+  try {
+    const res = await fetch(sourceUrl, {
+      signal: AbortSignal.timeout(3000),
+      headers: { Accept: 'application/rdap+json, application/json' },
+    });
+    if (!res.ok) return { emails: [], phones: [], sourceUrl };
+    const json = (await res.json()) as {
+      entities?: Array<{
+        roles?: string[];
+        vcardArray?: [string, Array<[string, Record<string, unknown>, string, unknown]>];
+        entities?: Array<{
+          roles?: string[];
+          vcardArray?: [string, Array<[string, Record<string, unknown>, string, unknown]>];
+        }>;
+      }>;
+    };
+
+    const emails = new Set<string>();
+    const phones = new Set<string>();
+    let registrar: string | undefined;
+    let orgName: string | undefined;
+
+    const parseEntities = (ents: typeof json.entities) => {
+      for (const ent of ents ?? []) {
+        const roles = ent.roles ?? [];
+        const vcard = ent.vcardArray?.[1] ?? [];
+        for (const prop of vcard) {
+          const propName = prop[0]?.toLowerCase();
+          const val = typeof prop[3] === 'string' ? prop[3].trim() : '';
+          if (!val) continue;
+          if (propName === 'fn') {
+            if (roles.includes('registrar') && !registrar) registrar = val;
+            if ((roles.includes('registrant') || roles.includes('administrative')) && !orgName) {
+              orgName = val;
+            }
+          } else if (propName === 'email') {
+            const clean = val.toLowerCase();
+            if (isCleanExtractedEmail(clean) && clean.endsWith(cleanDomain)) {
+              emails.add(clean);
+            }
+          } else if (propName === 'tel') {
+            const norm = normalizePhone(val.replace(/^tel:/i, ''));
+            if (isPlausiblePhoneNumber(norm)) phones.add(norm);
+          }
+        }
+        if (ent.entities) parseEntities(ent.entities);
+      }
+    };
+
+    parseEntities(json.entities);
+    return {
+      emails: Array.from(emails),
+      phones: Array.from(phones),
+      registrar,
+      orgName,
+      sourceUrl,
+    };
+  } catch {
+    return { emails: [], phones: [], sourceUrl };
+  }
+}
+
+export async function fetchCrtShSubdomains(domain: string): Promise<string[]> {
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, '');
+  try {
+    const res = await fetch(
+      `https://crt.sh/?q=${encodeURIComponent(`%.${cleanDomain}`)}&output=json`,
+      {
+        signal: AbortSignal.timeout(3200),
+        headers: { 'User-Agent': 'MarsaMaritimeIntel/1.0' },
+      }
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{ name_value?: string }>;
+    const subs = new Set<string>();
+    for (const row of rows.slice(0, 120)) {
+      const names = (row.name_value ?? '').split(/\s+/);
+      for (const raw of names) {
+        const host = raw.trim().toLowerCase().replace(/^\*\./, '');
+        if (
+          host &&
+          host !== cleanDomain &&
+          host !== `www.${cleanDomain}` &&
+          host.endsWith(`.${cleanDomain}`) &&
+          !/cpanel|webdisk|autodiscover|cpcontacts|cpcalendars/.test(host)
+        ) {
+          subs.add(host);
+        }
+      }
+    }
+
+    const priorityRe = /procure|purchas|suppl|vendor|portal|charter|ops|fleet|mail|crew|contact|careers/i;
+    return Array.from(subs)
+      .sort((a, b) => Number(priorityRe.test(b)) - Number(priorityRe.test(a)))
+      .slice(0, 8);
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchWaybackDomainIntel(domain: string): Promise<{
+  emails: string[];
+  signatures: EmailSignatureContext[];
+  phones: string[];
+  archivedUrls: string[];
+}> {
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, '');
+  try {
+    const cdxUrl = `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
+      `${cleanDomain}/*`
+    )}&output=json&fl=original,timestamp,mimetype&filter=statuscode:200&collapse=urlkey&limit=40`;
+    const res = await fetch(cdxUrl, {
+      signal: AbortSignal.timeout(3400),
+      headers: { 'User-Agent': 'MarsaMaritimeIntel/1.0' },
+    });
+    if (!res.ok) return { emails: [], signatures: [], phones: [], archivedUrls: [] };
+    const rows = (await res.json()) as string[][];
+    if (!Array.isArray(rows) || rows.length <= 1) {
+      return { emails: [], signatures: [], phones: [], archivedUrls: [] };
+    }
+
+    const candidates = rows
+      .slice(1)
+      .map(([original, timestamp, mimetype]) => ({ original, timestamp, mimetype }))
+      .filter((r) =>
+        /contact|procure|purchas|suppl|charter|team|about|imprint|impressum|legal|\.pdf/i.test(
+          r.original
+        )
+      )
+      .slice(0, 2);
+
+    const emails = new Set<string>();
+    const signatures: EmailSignatureContext[] = [];
+    const phones = new Set<string>();
+    const archivedUrls: string[] = [];
+
+    await Promise.allSettled(
+      candidates.map(async (item) => {
+        const snapUrl = `https://web.archive.org/web/${item.timestamp}id_/${item.original}`;
+        const page = await fetchHtmlPage(snapUrl);
+        if (!page) return;
+        archivedUrls.push(`https://web.archive.org/web/${item.timestamp}/${item.original}`);
+        for (const e of extractEmailsFromHtml(page.html)) {
+          if (e.endsWith(cleanDomain)) emails.add(e);
+        }
+        const { contexts, jsonLdPhones } = extractEmailContextsFromHtml(
+          page.html,
+          archivedUrls[archivedUrls.length - 1]
+        );
+        for (const p of jsonLdPhones) phones.add(p);
+        for (const ctx of contexts) {
+          if (ctx.email.endsWith(cleanDomain)) {
+            emails.add(ctx.email);
+            signatures.push(ctx);
+            for (const p of ctx.phones) phones.add(p);
+          }
+        }
+      })
+    );
+
+    return {
+      emails: Array.from(emails),
+      signatures,
+      phones: Array.from(phones),
+      archivedUrls,
+    };
+  } catch {
+    return { emails: [], signatures: [], phones: [], archivedUrls: [] };
+  }
 }
 
 export type CorporatePatternId =
