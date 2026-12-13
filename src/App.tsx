@@ -46,7 +46,6 @@ import {
   type SiteSettingsConfig,
 } from './components/OwnerControlCenter';
 import { SavedDirectoryView } from './components/SavedDirectoryView';
-import { VerificationStatus } from './components/VerificationBadge';
 import {
   auth,
   db,
@@ -69,7 +68,7 @@ import { exportMaritimeResultCsv } from './utils/csvExport';
 
 type AppView = 'discover' | 'verify' | 'directory' | 'owner';
 type QueryMode = 'auto' | 'vessel' | 'company';
-type VerdictFilter = 'all' | 'mgmt_proc' | 'verified' | 'cited' | 'no_email';
+type VerdictFilter = 'all' | 'mgmt_proc' | 'with_email';
 type DepartmentFilter =
   | 'all'
   | 'management'
@@ -472,17 +471,8 @@ export default function App() {
       if (deptFilter !== 'all' && c.department !== deptFilter) return false;
       if (verdictFilter === 'mgmt_proc') {
         if (c.department !== 'management' && c.department !== 'procurement') return false;
-      } else if (verdictFilter === 'verified') {
-        if (c.verification?.verdict !== 'verified_real') return false;
-      } else if (verdictFilter === 'cited') {
-        if (
-          c.verification?.verdict !== 'verified_real' &&
-          c.verification?.verdict !== 'domain_active_cited'
-        ) {
-          return false;
-        }
-      } else if (verdictFilter === 'no_email') {
-        if (c.email) return false;
+      } else if (verdictFilter === 'with_email') {
+        if (!c.email) return false;
       }
 
       if (!textFilter) return true;
@@ -1492,8 +1482,7 @@ export default function App() {
                             [
                               { id: 'all', ar: 'الكل', en: 'All' },
                               { id: 'mgmt_proc', ar: 'الإدارة والمشتريات', en: 'Mgmt & Procurement' },
-                              { id: 'verified', ar: 'إيميل رسمي 100%', en: 'Official Email 100%' },
-                              { id: 'cited', ar: 'نشط ومذكور علناً', en: 'Active & Cited' },
+                              { id: 'with_email', ar: 'لديهم بريد إلكتروني', en: 'With Email' },
                             ] as const
                           ).map((tab) => (
                             <button
@@ -1546,29 +1535,21 @@ export default function App() {
                               DEPT_LABELS[contact.department]?.[lang] ?? contact.department;
                             return (
                               <div key={contact.id} className="p-4 space-y-3">
-                                <div className="flex flex-wrap items-start justify-between gap-2">
-                                  <div className="min-w-0 flex-1">
-                                    <div className="font-semibold text-sm text-slate-900 leading-snug">
-                                      {lang === 'ar' && contact.nameAr
-                                        ? `${contact.name} · ${contact.nameAr}`
-                                        : contact.name}
-                                    </div>
-                                    <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
-                                      <span>
-                                        {lang === 'ar' && contact.roleAr
-                                          ? contact.roleAr
-                                          : contact.role}
-                                      </span>
-                                      <span aria-hidden="true">·</span>
-                                      <span>{deptLabel}</span>
-                                    </div>
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-sm text-slate-900 leading-snug">
+                                    {lang === 'ar' && contact.nameAr
+                                      ? `${contact.name} · ${contact.nameAr}`
+                                      : contact.name}
                                   </div>
-                                  <VerificationStatus
-                                    verdict={contact.verification?.verdict}
-                                    confidenceScore={contact.confidenceScore ?? contact.verification?.confidenceScore}
-                                    hasEmail={Boolean(contact.email)}
-                                    lang={lang}
-                                  />
+                                  <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                    <span>
+                                      {lang === 'ar' && contact.roleAr
+                                        ? contact.roleAr
+                                        : contact.role}
+                                    </span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{deptLabel}</span>
+                                  </div>
                                 </div>
 
                                 {contact.email ? (
@@ -1696,9 +1677,6 @@ export default function App() {
                                 {lang === 'ar' ? 'البريد الإلكتروني' : 'Email Address'}
                               </th>
                               <th className="py-3 px-4 text-start">
-                                {lang === 'ar' ? 'حالة التحقق الواقعي' : 'Verification Verdict'}
-                              </th>
-                              <th className="py-3 px-4 text-start">
                                 {lang === 'ar' ? 'الهاتف / المصدر' : 'Phone / Source'}
                               </th>
                               <th className="py-3 px-4 text-end">
@@ -1758,15 +1736,6 @@ export default function App() {
                                           : 'Not publicly published'}
                                       </span>
                                     )}
-                                  </td>
-
-                                  <td className="py-3.5 px-4">
-                                    <VerificationStatus
-                                      verdict={contact.verification?.verdict}
-                                      confidenceScore={contact.confidenceScore ?? contact.verification?.confidenceScore}
-                                      hasEmail={Boolean(contact.email)}
-                                      lang={lang}
-                                    />
                                   </td>
 
                                   <td className="py-3.5 px-4 text-xs text-slate-600">
