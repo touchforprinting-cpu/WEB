@@ -53,6 +53,20 @@ app.get('/api/b2b/diagnostics', async (req, res) => {
   }
 });
 
+const ALLOWED_DEPARTMENTS = new Set([
+  'all',
+  'management',
+  'ship_owner',
+  'ship_management',
+  'technical',
+  'catering',
+  'procurement',
+  'chartering',
+  'operations',
+  'crewing',
+  'general',
+]);
+
 app.post('/api/maritime/search', async (req, res) => {
   try {
     const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
@@ -60,6 +74,8 @@ app.post('/api/maritime/search', async (req, res) => {
       req.body?.queryType === 'vessel' || req.body?.queryType === 'company'
         ? req.body.queryType
         : 'auto';
+    const rawDept = typeof req.body?.targetDepartment === 'string' ? req.body.targetDepartment.trim() : 'all';
+    const targetDepartment = ALLOWED_DEPARTMENTS.has(rawDept) ? rawDept : 'all';
     const engines = Array.isArray(req.body?.engines)
       ? (req.body.engines as AiEngineId[])
       : undefined;
@@ -81,6 +97,7 @@ app.post('/api/maritime/search', async (req, res) => {
     const result = await runMaritimeIntelligenceSearch({
       query,
       queryType,
+      targetDepartment: targetDepartment as Parameters<typeof runMaritimeIntelligenceSearch>[0]['targetDepartment'],
       engines,
     });
     res.json(result);

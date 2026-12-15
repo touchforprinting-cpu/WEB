@@ -86,6 +86,15 @@ const ROLE_PREFIXES = new Set([
   'finance',
   'accounts',
   'invoicing',
+  'catering',
+  'provisions',
+  'victualling',
+  'shipmanagement',
+  'ism',
+  'owner',
+  'owners',
+  'ownership',
+  'technicaldept',
 ]);
 
 const IGNORED_NOISE_DOMAINS = [
@@ -673,7 +682,7 @@ function htmlToStructuredLines(rawHtml: string): string[] {
 }
 
 const ROLE_HINT_RE =
-  /\b(ceo|cfo|coo|cto|director|manager|head of|superintendent|officer|captain|capt\.|master|coordinator|executive|president|vp|vice president|chartering|procurement|purchasing|supply|operations|technical|crewing|manning|dpa|marine|fleet|broker|agent|contact|desk)\b/i;
+  /\b(ceo|cfo|coo|cto|director|manager|head of|superintendent|officer|captain|capt\.|master|coordinator|executive|president|vp|vice president|chartering|procurement|purchasing|supply|operations|technical|crewing|manning|dpa|marine|fleet|broker|agent|contact|desk|catering|provisions|victualling|steward|ship\s*management|ship\s*owner|shipowner|ism)\b/i;
 
 function inferNameAndRoleFromLines(
   nearbyLines: string[],
@@ -1155,6 +1164,12 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
     '/leadership',
     '/offices',
     '/chartering',
+    '/catering',
+    '/provisions',
+    '/ship-management',
+    '/fleet-management',
+    '/technical',
+    '/owners',
     '/en/contact-us',
   ];
   for (const p of fallbackPaths) {
@@ -1185,7 +1200,7 @@ export async function crawlCompanyWebsiteForEmails(websiteUrl: string): Promise<
       const isDocCard = /\.(pdf|vcf)(\?|$)/i.test(href);
       if (
         !isDocCard &&
-        !/contact|imprint|impressum|legal|procure|purchas|suppl|vendor|office|location|team|leadership|management|board|about|charter|crew|fleet|press|media/i.test(
+        !/contact|imprint|impressum|legal|procure|purchas|suppl|vendor|office|location|team|leadership|management|board|about|charter|crew|fleet|press|media|catering|provision|technical|owner|ism/i.test(
           href
         )
       ) {

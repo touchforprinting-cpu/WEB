@@ -36,20 +36,25 @@ export interface EmailVerificationResult {
   checkedAt: string;
 }
 
+export type MaritimeDepartment =
+  | 'management'
+  | 'ship_owner'
+  | 'ship_management'
+  | 'technical'
+  | 'catering'
+  | 'procurement'
+  | 'chartering'
+  | 'operations'
+  | 'crewing'
+  | 'general';
+
 export interface MaritimeContact {
   id: string;
   name: string;
   nameAr?: string;
   role: string;
   roleAr?: string;
-  department:
-    | 'management'
-    | 'chartering'
-    | 'operations'
-    | 'technical'
-    | 'crewing'
-    | 'procurement'
-    | 'general';
+  department: MaritimeDepartment;
   email: string | null;
   isInferredPattern: boolean;
   phone?: string | null;
@@ -66,13 +71,33 @@ export interface VesselDetails {
   vesselName: string;
   imoNumber?: string | null;
   mmsi?: string | null;
+  callSign?: string | null;
   flag?: string | null;
   vesselType?: string | null;
   buildYear?: string | null;
   dwt?: string | null;
+  grossTonnage?: string | null;
+  dimensions?: string | null;
   registeredOwner?: string | null;
+  beneficialOwner?: string | null;
   ismManager?: string | null;
   commercialOperator?: string | null;
+  classSociety?: string | null;
+  piClub?: string | null;
+  shipbuilder?: string | null;
+  pscSummary?: string | null;
+  aisPosition?: string | null;
+  aisLastReport?: string | null;
+  aisRiskStatus?: 'active' | 'delayed' | 'dark_alert' | 'unknown' | null;
+  aisRiskNoteAr?: string | null;
+  aisRiskNoteEn?: string | null;
+  destination?: string | null;
+  eta?: string | null;
+  lastPort?: string | null;
+  speedDraught?: string | null;
+  sanctionsStatus?: string | null;
+  portCallHistory?: string[];
+  ownershipChain?: string[];
 }
 
 export interface CompanyDetails {
@@ -85,6 +110,11 @@ export interface CompanyDetails {
   fleetSummary?: string | null;
   maritimeSector?: string | null;
   corporateEmailPattern?: string | null;
+  leiCode?: string | null;
+  parentGroup?: string | null;
+  ukCompanyNumber?: string | null;
+  beneficialOwners?: string[];
+  sanctionsScreening?: string | null;
   overviewAr?: string | null;
   overviewEn?: string | null;
 }

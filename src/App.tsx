@@ -61,6 +61,7 @@ import {
 } from './firebase';
 import type {
   MaritimeContact,
+  MaritimeDepartment,
   MaritimeSearchResponse,
   SavedDirectoryEntry,
 } from './types/maritime';
@@ -69,15 +70,7 @@ import { exportMaritimeResultCsv } from './utils/csvExport';
 type AppView = 'discover' | 'verify' | 'directory' | 'owner';
 type QueryMode = 'auto' | 'vessel' | 'company';
 type VerdictFilter = 'all' | 'mgmt_proc' | 'with_email';
-type DepartmentFilter =
-  | 'all'
-  | 'management'
-  | 'chartering'
-  | 'operations'
-  | 'technical'
-  | 'crewing'
-  | 'procurement'
-  | 'general';
+type DepartmentFilter = 'all' | MaritimeDepartment;
 
 const DIRECTORY_STORAGE_KEY = 'marsa_maritime_directory_v1';
 
@@ -105,11 +98,14 @@ const DEFAULT_SITE_SETTINGS: SiteSettingsConfig = {
 const DEPT_LABELS: Record<DepartmentFilter, { ar: string; en: string }> = {
   all: { ar: 'كل الأقسام', en: 'All Depts' },
   management: { ar: 'الإدارة العليا', en: 'Management' },
+  ship_owner: { ar: 'مالك السفينة', en: "Ship's Owner" },
+  ship_management: { ar: 'إدارة السفن', en: 'Ship Management' },
+  technical: { ar: 'القسم الفني', en: 'Technical Dept.' },
+  catering: { ar: 'الإعاشة والتموين', en: 'Catering' },
+  procurement: { ar: 'المشتريات', en: 'Procurement' },
   chartering: { ar: 'التأجير', en: 'Chartering' },
   operations: { ar: 'العمليات', en: 'Operations' },
-  technical: { ar: 'الفني والأسطول', en: 'Technical' },
   crewing: { ar: 'الأطقم', en: 'Crewing' },
-  procurement: { ar: 'المشتريات', en: 'Procurement' },
   general: { ar: 'عام / رسمي', en: 'General' },
 };
 
@@ -142,6 +138,7 @@ export default function App() {
 
   const [query, setQuery] = useState('');
   const [queryMode, setQueryMode] = useState<QueryMode>('auto');
+  const [searchDepartment, setSearchDepartment] = useState<DepartmentFilter>('all');
   const [loading, setLoading] = useState(false);
   const [loadingStage, setLoadingStage] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -297,7 +294,11 @@ export default function App() {
     };
   }, [loading]);
 
-  const executeSearch = async (targetQuery: string, mode: QueryMode = queryMode) => {
+  const executeSearch = async (
+    targetQuery: string,
+    mode: QueryMode = queryMode,
+    targetDept: DepartmentFilter = searchDepartment
+  ) => {
     const trimmed = targetQuery.trim();
     if (!trimmed) return;
 
@@ -305,6 +306,7 @@ export default function App() {
     setMobileMenuOpen(false);
     setQuery(trimmed);
     setQueryMode(mode);
+    setSearchDepartment(targetDept);
     setLoading(true);
     setError(null);
     setVerdictFilter('all');
@@ -315,7 +317,11 @@ export default function App() {
       const response = await fetch('/api/maritime/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: trimmed, queryType: mode }),
+        body: JSON.stringify({
+          query: trimmed,
+          queryType: mode,
+          targetDepartment: targetDept,
+        }),
       });
       const rawText = await response.text();
       let data: { error?: string } & Partial<MaritimeSearchResponse> = {};
@@ -331,7 +337,15 @@ export default function App() {
       if (!response.ok) {
         throw new Error(data.error || 'Search failed');
       }
-      setResult(data as MaritimeSearchResponse);
+      const typedResult = data as MaritimeSearchResponse;
+      setResult(typedResult);
+      if (
+        targetDept !== 'all' &&
+        Array.isArray(typedResult.contacts) &&
+        typedResult.contacts.some((c) => c.department === targetDept)
+      ) {
+        setDeptFilter(targetDept);
+      }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unexpected search error';
       setError(message);
@@ -342,7 +356,7 @@ export default function App() {
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    executeSearch(query, queryMode);
+    executeSearch(query, queryMode, searchDepartment);
   };
 
   const handleCopyEmail = async (email: string) => {
@@ -1031,6 +1045,24 @@ export default function App() {
                       className="w-full h-12 ps-10 pe-4 py-3 text-sm bg-white border border-slate-200 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/50"
                     />
                   </div>
+                  <select
+                    value={searchDepartment}
+                    onChange={(e) => setSearchDepartment(e.target.value as DepartmentFilter)}
+                    aria-label={lang === 'ar' ? 'القسم المستهدف' : 'Target Department'}
+                    className="h-12 px-3 py-2 text-xs sm:text-sm font-medium bg-white border border-slate-200 rounded-md text-slate-800 focus:outline-none focus:ring-2 focus:ring-cyan-400/50 shrink-0"
+                  >
+                    {(Object.keys(DEPT_LABELS) as DepartmentFilter[]).map((key) => (
+                      <option key={key} value={key}>
+                        {key === 'all'
+                          ? lang === 'ar'
+                            ? 'القسم: كل الأقسام'
+                            : 'Dept: All'
+                          : lang === 'ar'
+                            ? DEPT_LABELS[key].ar
+                            : DEPT_LABELS[key].en}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="submit"
                     disabled={loading || !query.trim()}
@@ -1289,6 +1321,53 @@ export default function App() {
                               </span>
                             </span>
                           )}
+                          {result.company.parentGroup && (
+                            <span className="text-slate-500">
+                              {lang === 'ar' ? 'المجموعة المالكة (UBO): ' : 'Parent Group: '}
+                              <span className="font-medium text-slate-800">
+                                {result.company.parentGroup}
+                              </span>
+                            </span>
+                          )}
+                          {result.company.beneficialOwners &&
+                            result.company.beneficialOwners.length > 0 &&
+                            result.company.beneficialOwners.join(', ') !==
+                              result.company.parentGroup && (
+                              <span className="text-slate-500">
+                                {lang === 'ar' ? 'الملاك المستفيدون (PSC): ' : 'Beneficial Owners: '}
+                                <span className="font-medium text-slate-800">
+                                  {result.company.beneficialOwners.join(' · ')}
+                                </span>
+                              </span>
+                            )}
+                          {result.company.leiCode && (
+                            <span className="text-slate-500 font-mono tabular-nums" dir="ltr">
+                              LEI: {result.company.leiCode}
+                            </span>
+                          )}
+                          {result.company.ukCompanyNumber && (
+                            <span className="text-slate-500 font-mono tabular-nums" dir="ltr">
+                              UK Co: {result.company.ukCompanyNumber}
+                            </span>
+                          )}
+                          {result.company.sanctionsScreening &&
+                            result.company.sanctionsScreening !== 'Not checked' && (
+                              <span
+                                className={
+                                  /^ALERT/i.test(result.company.sanctionsScreening)
+                                    ? 'font-semibold text-rose-700'
+                                    : 'font-medium text-emerald-700'
+                                }
+                              >
+                                {/^ALERT/i.test(result.company.sanctionsScreening)
+                                  ? lang === 'ar'
+                                    ? `تنبيه عقوبات: ${result.company.sanctionsScreening}`
+                                    : result.company.sanctionsScreening
+                                  : lang === 'ar'
+                                    ? 'الفحص الأمني: سليمة (OFAC / UN)'
+                                    : result.company.sanctionsScreening}
+                              </span>
+                            )}
                         </div>
                       </div>
 
@@ -1376,7 +1455,155 @@ export default function App() {
                             value={result.vessel.mmsi || '—'}
                             mono
                           />
+                          {(result.vessel.callSign || result.vessel.dimensions) && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'إشارة النداء / الأبعاد' : 'Call Sign / Size'}
+                              value={
+                                [result.vessel.callSign, result.vessel.dimensions]
+                                  .filter(Boolean)
+                                  .join(' · ') || '—'
+                              }
+                              mono
+                            />
+                          )}
+                          {result.vessel.grossTonnage && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'الحمولة الإجمالية (GT)' : 'Gross Tonnage'}
+                              value={result.vessel.grossTonnage}
+                              mono
+                            />
+                          )}
+                          {result.vessel.beneficialOwner && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'المالك المستفيد (UBO)' : 'Beneficial Owner'}
+                              value={result.vessel.beneficialOwner}
+                            />
+                          )}
+                          {result.vessel.sanctionsStatus && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'فحص العقوبات الدولية' : 'Sanctions Check'}
+                              tone={
+                                /^ALERT/i.test(result.vessel.sanctionsStatus)
+                                  ? 'alert'
+                                  : /clear|not sanctioned/i.test(result.vessel.sanctionsStatus)
+                                    ? 'good'
+                                    : 'default'
+                              }
+                              value={
+                                /^ALERT/i.test(result.vessel.sanctionsStatus)
+                                  ? result.vessel.sanctionsStatus
+                                  : /clear|not sanctioned/i.test(result.vessel.sanctionsStatus)
+                                    ? lang === 'ar'
+                                      ? 'سليمة · غير مدرجة (OFAC / UN / قوائم دولية)'
+                                      : result.vessel.sanctionsStatus
+                                    : result.vessel.sanctionsStatus
+                              }
+                            />
+                          )}
+                          {(result.vessel.aisRiskNoteAr || result.vessel.aisRiskNoteEn) && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'تحليل سلوك إشارة AIS' : 'AIS Behavioral Check'}
+                              tone={
+                                result.vessel.aisRiskStatus === 'dark_alert'
+                                  ? 'alert'
+                                  : result.vessel.aisRiskStatus === 'delayed'
+                                    ? 'warn'
+                                    : result.vessel.aisRiskStatus === 'active'
+                                      ? 'good'
+                                      : 'default'
+                              }
+                              value={
+                                (lang === 'ar'
+                                  ? result.vessel.aisRiskNoteAr || result.vessel.aisRiskNoteEn
+                                  : result.vessel.aisRiskNoteEn || result.vessel.aisRiskNoteAr) ||
+                                '—'
+                              }
+                            />
+                          )}
+                          {result.vessel.aisPosition && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'الموقع الملاحي (AIS)' : 'AIS Position'}
+                              value={
+                                result.vessel.aisLastReport
+                                  ? `${result.vessel.aisPosition} (${result.vessel.aisLastReport})`
+                                  : result.vessel.aisPosition
+                              }
+                            />
+                          )}
+                          {result.vessel.destination && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'الوجهة القادمة (ETA)' : 'Destination / ETA'}
+                              value={
+                                result.vessel.eta
+                                  ? `${result.vessel.destination} · ${result.vessel.eta}`
+                                  : result.vessel.destination
+                              }
+                            />
+                          )}
+                          {result.vessel.lastPort && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'آخر ميناء مغادرة' : 'Last Port'}
+                              value={result.vessel.lastPort}
+                            />
+                          )}
+                          {result.vessel.speedDraught && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'السرعة والغاطس' : 'Speed & Draught'}
+                              value={result.vessel.speedDraught}
+                              mono
+                            />
+                          )}
+                          {result.vessel.classSociety && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'هيئة التصنيف' : 'Class Society'}
+                              value={result.vessel.classSociety}
+                            />
+                          )}
+                          {result.vessel.piClub && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'نادي التأمين (P&I Club)' : 'P&I Club'}
+                              value={result.vessel.piClub}
+                            />
+                          )}
+                          {result.vessel.shipbuilder && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'حوض البناء' : 'Shipbuilder'}
+                              value={result.vessel.shipbuilder}
+                            />
+                          )}
+                          {result.vessel.pscSummary && (
+                            <MetricCell
+                              label={lang === 'ar' ? 'التفتيش البحري (PSC)' : 'PSC / MOU'}
+                              value={result.vessel.pscSummary}
+                            />
+                          )}
                         </div>
+                        {result.vessel.ownershipChain &&
+                          result.vessel.ownershipChain.length > 0 && (
+                            <div className="mt-3 px-3 py-2 bg-slate-50 border border-slate-200 rounded text-xs">
+                              <span className="font-semibold text-slate-700 me-2">
+                                {lang === 'ar'
+                                  ? 'سلسلة الملكية والإدارة:'
+                                  : 'Ownership & Management Chain:'}
+                              </span>
+                              <span className="text-slate-600" dir="ltr">
+                                {result.vessel.ownershipChain.join('  →  ')}
+                              </span>
+                            </div>
+                          )}
+                        {result.vessel.portCallHistory &&
+                          result.vessel.portCallHistory.length > 0 && (
+                            <div className="mt-3 px-3 py-2 bg-slate-50 border border-slate-200 rounded text-xs">
+                              <span className="font-semibold text-slate-700 me-2">
+                                {lang === 'ar'
+                                  ? 'سجل الموانئ الأخيرة (12 شهراً):'
+                                  : 'Recent Port Calls (12m):'}
+                              </span>
+                              <span className="text-slate-600" dir="ltr">
+                                {result.vessel.portCallHistory.join(' · ')}
+                              </span>
+                            </div>
+                          )}
                       </div>
                     )}
 
@@ -2106,16 +2333,36 @@ function MetricCell({
   label,
   value,
   mono = false,
+  tone = 'default',
 }: {
   label: string;
   value: string;
   mono?: boolean;
+  tone?: 'default' | 'good' | 'warn' | 'alert';
 }) {
+  const containerClass =
+    tone === 'alert'
+      ? 'px-3 py-2 bg-rose-50 border border-rose-200 rounded'
+      : tone === 'warn'
+        ? 'px-3 py-2 bg-amber-50 border border-amber-200 rounded'
+        : tone === 'good'
+          ? 'px-3 py-2 bg-emerald-50/60 border border-emerald-200 rounded'
+          : 'px-3 py-2 bg-slate-50 border border-slate-200 rounded';
+
+  const valueClass =
+    tone === 'alert'
+      ? 'text-rose-800'
+      : tone === 'warn'
+        ? 'text-amber-900'
+        : tone === 'good'
+          ? 'text-emerald-900'
+          : 'text-slate-900';
+
   return (
-    <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded">
+    <div className={containerClass} title={value}>
       <div className="text-[11px] text-slate-500">{label}</div>
       <div
-        className={`text-xs font-semibold text-slate-900 mt-0.5 truncate ${
+        className={`text-xs font-semibold ${valueClass} mt-0.5 truncate ${
           mono ? 'font-mono tabular-nums' : ''
         }`}
       >

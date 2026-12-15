@@ -30,6 +30,15 @@ export function exportMaritimeResultCsv(result: MaritimeSearchResponse) {
     'Cited In Web Search',
     'SMTP Status',
     'Source URL',
+    'Call Sign',
+    'Beneficial Owner / Parent',
+    'Sanctions Status',
+    'AIS Destination',
+    'AIS Risk Status',
+    'Class Society',
+    'P&I Club',
+    'Shipbuilder',
+    'PSC Summary',
   ];
 
   const rows = result.contacts.map((c) => [
@@ -53,6 +62,15 @@ export function exportMaritimeResultCsv(result: MaritimeSearchResponse) {
     c.verification?.citedInWebSearch ?? '',
     c.verification?.smtpStatus ?? '',
     c.sourceUrl ?? '',
+    result.vessel?.callSign ?? '',
+    result.vessel?.beneficialOwner ?? result.company.parentGroup ?? '',
+    result.vessel?.sanctionsStatus ?? result.company.sanctionsScreening ?? '',
+    result.vessel?.destination ?? '',
+    result.vessel?.aisRiskNoteEn ?? '',
+    result.vessel?.classSociety ?? '',
+    result.vessel?.piClub ?? '',
+    result.vessel?.shipbuilder ?? '',
+    result.vessel?.pscSummary ?? '',
   ]);
 
   const csvContent =

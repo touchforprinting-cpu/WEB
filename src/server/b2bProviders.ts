@@ -1,4 +1,4 @@
-import type { MaritimeContact } from '../types/maritime.ts';
+import type { MaritimeContact, MaritimeDepartment } from '../types/maritime.ts';
 
 export type B2bProviderId = 'apollo' | 'hunter' | 'prospeo';
 
@@ -87,6 +87,13 @@ function splitNameParts(fullName: string): { firstName: string; lastName: string
 }
 
 function classifyDepartment(text: string): MaritimeContact['department'] {
+  if (/catering|provision|victual|galley|steward|mess\b|food\s*supply/i.test(text)) return 'catering';
+  if (/ship\s*management|vessel\s*management|\bism\b|fleet\s*management|ship\s*manager/i.test(text)) {
+    return 'ship_management';
+  }
+  if (/ship.?owner|registered\s*owner|vessel\s*owner|\bowner\b|principal/i.test(text)) {
+    return 'ship_owner';
+  }
   if (/charter|commerc|fixture|broker/i.test(text)) return 'chartering';
   if (/ops|operat|voyage|port|dispatch/i.test(text)) return 'operations';
   if (/tech|fleet|super|safety|hseq|vet|engine|marine/i.test(text)) return 'technical';
@@ -157,9 +164,16 @@ export async function fetchApolloDomainContacts(domain: string): Promise<{
             'Procurement',
             'Purchasing',
             'Supply Chain',
+            'Catering',
+            'Provisions',
+            'Ship Management',
+            'ISM Manager',
             'Technical',
+            'Technical Department',
             'Fleet',
             'Superintendent',
+            'Ship Owner',
+            'Owner',
             'Chartering',
             'Operations',
             'Crewing',
@@ -606,7 +620,10 @@ export async function verifyEmailWithHunter(
   }
 }
 
-export async function fetchProspeoDomainContacts(domain: string): Promise<{
+export async function fetchProspeoDomainContacts(
+  domain: string,
+  targetDepartment?: MaritimeDepartment | 'all'
+): Promise<{
   contacts: B2bDiscoveredContact[];
   companyPatch: B2bDomainEnrichmentResult['companyPatch'];
   sources: Array<{ title: string; url: string }>;
@@ -708,12 +725,16 @@ export async function fetchProspeoDomainContacts(domain: string): Promise<{
           .map((r) => r.person)
           .filter((p): p is NonNullable<typeof p> => Boolean(p?.person_id || p?.full_name));
 
-        // Prioritize maritime procurement & leadership titles for email reveal (max 3 credits per search)
+        // Prioritize selected department and key maritime roles for email reveal (max 3 credits per search)
         const priorityScore = (title = '') => {
-          if (/procure|purchas|supply|spare/i.test(title)) return 3;
-          if (/technical|fleet|superintendent|charter/i.test(title)) return 2;
-          if (/director|ceo|head|manager|vp/i.test(title)) return 1;
-          return 0;
+          let score = 0;
+          if (targetDepartment && targetDepartment !== 'all' && classifyDepartment(title) === targetDepartment) {
+            score += 5;
+          }
+          if (/procure|purchas|supply|spare|catering|provision/i.test(title)) score += 3;
+          else if (/ship\s*management|\bism\b|technical|fleet|superintendent|ship.?owner|owner|charter/i.test(title)) score += 2;
+          else if (/director|ceo|head|manager|vp/i.test(title)) score += 1;
+          return score;
         };
 
         const sortedPeople = [...people].sort(
@@ -902,7 +923,8 @@ export async function verifyEmailWithProspeo(
 }
 
 export async function fetchAllB2bDomainIntel(
-  domain: string
+  domain: string,
+  targetDepartment?: MaritimeDepartment | 'all'
 ): Promise<B2bDomainEnrichmentResult> {
   const cleanDomain = sanitizeDomain(domain);
   if (!cleanDomain) {
@@ -910,7 +932,7 @@ export async function fetchAllB2bDomainIntel(
   }
 
   const [prospeoRes, apolloRes, hunterRes] = await Promise.all([
-    fetchProspeoDomainContacts(cleanDomain),
+    fetchProspeoDomainContacts(cleanDomain, targetDepartment),
     fetchApolloDomainContacts(cleanDomain),
     fetchHunterDomainContacts(cleanDomain),
   ]);

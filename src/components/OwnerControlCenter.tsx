@@ -838,7 +838,10 @@ export function OwnerControlCenter({
             >
               <option value="procurement">{lang === 'ar' ? 'المشتريات' : 'Procurement'}</option>
               <option value="management">{lang === 'ar' ? 'الإدارة العليا' : 'Management'}</option>
-              <option value="technical">{lang === 'ar' ? 'الفني والأسطول' : 'Technical'}</option>
+              <option value="ship_owner">{lang === 'ar' ? 'مالك السفينة' : "Ship's Owner"}</option>
+              <option value="ship_management">{lang === 'ar' ? 'إدارة السفن' : 'Ship Management'}</option>
+              <option value="technical">{lang === 'ar' ? 'القسم الفني' : 'Technical Dept.'}</option>
+              <option value="catering">{lang === 'ar' ? 'الإعاشة والتموين' : 'Catering'}</option>
               <option value="chartering">{lang === 'ar' ? 'التأجير' : 'Chartering'}</option>
               <option value="operations">{lang === 'ar' ? 'العمليات' : 'Operations'}</option>
               <option value="crewing">{lang === 'ar' ? 'الأطقم' : 'Crewing'}</option>

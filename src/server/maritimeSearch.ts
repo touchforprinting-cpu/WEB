@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import type {
   GroundingSource,
   MaritimeContact,
+  MaritimeDepartment,
   MaritimeSearchResponse,
   VesselDetails,
 } from '../types/maritime.ts';
@@ -30,6 +31,15 @@ import {
   inspectDomainHealth,
   verifySingleEmail,
 } from './verifier.ts';
+import {
+  analyzeAisBehavior,
+  fetchDatalasticVesselIntel,
+  fetchUkCompaniesHouseIntel,
+  fetchVesselClassComplianceOsint,
+  screenMaritimeSanctions,
+  type UkCompaniesHouseResult,
+  type VesselClassComplianceResult,
+} from './lloydsIntel.ts';
 
 let gemini4CooldownUntil = 0;
 
@@ -475,18 +485,44 @@ async function fetchVesselFinderIntel(query: string): Promise<{
     const flag = cleanText.match(/Flag\s+([A-Za-z\s]{2,35}?)\s+Year of Build/i)?.[1]?.trim();
     const buildYear = cleanText.match(/Year of Build\s+([0-9]{4})/i)?.[1];
     const dwt = cleanText.match(/Deadweight \(t\)\s+([0-9,]+)/i)?.[1];
+    const gt = cleanText.match(/Gross Tonnage\s+([0-9,]+)/i)?.[1];
     const mmsi = detHtml.match(/MMSI\s*[:<>/tdh\s"]*\b([0-9]{9})\b/i)?.[1];
+    const callSign = cleanText.match(/Callsign\s+([A-Z0-9]{3,10})\b/i)?.[1];
+    const dimMatch = cleanText.match(/Length \/ Beam\s+([0-9.]+\s*\/\s*[0-9.]+\s*m)/i)?.[1];
+    const aisPosMatch = cleanText.match(/The current position of [^.]+ is (?:at|in)\s+([^.]+?)\s+reported\s+([^.]+?)\s+by AIS/i);
+    const destEtaMatch = cleanText.match(
+      /Destination\s+([A-Za-z0-9,.\s()-]{2,55}?)\s+ETA:\s*([A-Za-z]{3}\s+\d{1,2},\s+\d{2}:\d{2}|-)/i
+    );
+    const lastPortMatch = cleanText.match(
+      /Last Port\s+([A-Za-z0-9,.\s()-]{2,55}?)\s+ATD:\s*([A-Za-z]{3}\s+\d{1,2},\s+\d{2}:\d{2}(?:\s+UTC)?)/i
+    );
+    const speedMatch = cleanText.match(/sailing at a speed of\s+([0-9.]+\s*knots)/i)?.[1];
+    const draughtMatch = cleanText.match(/Current draught\s+([0-9.]+\s*m)/i)?.[1];
 
     if (name) vesselFacts.vesselName = name;
     if (imo) vesselFacts.imoNumber = imo;
     if (mmsi) vesselFacts.mmsi = mmsi;
+    if (callSign) vesselFacts.callSign = callSign;
     if (type) vesselFacts.vesselType = type;
     if (flag) vesselFacts.flag = flag;
     if (buildYear) vesselFacts.buildYear = buildYear;
     if (dwt) vesselFacts.dwt = `${dwt} t`;
+    if (gt) vesselFacts.grossTonnage = gt;
+    if (dimMatch) vesselFacts.dimensions = dimMatch.replace('/', '×').trim();
+    if (aisPosMatch?.[1]) vesselFacts.aisPosition = aisPosMatch[1].trim();
+    if (aisPosMatch?.[2]) vesselFacts.aisLastReport = aisPosMatch[2].trim();
+    if (destEtaMatch?.[1]) vesselFacts.destination = destEtaMatch[1].trim();
+    if (destEtaMatch?.[2] && !/^-/.test(destEtaMatch[2].trim())) vesselFacts.eta = destEtaMatch[2].trim();
+    if (lastPortMatch?.[1]) {
+      vesselFacts.lastPort = lastPortMatch[2]
+        ? `${lastPortMatch[1].trim()} (${lastPortMatch[2].trim()})`
+        : lastPortMatch[1].trim();
+    }
+    const speedParts = [speedMatch, draughtMatch].filter(Boolean);
+    if (speedParts.length) vesselFacts.speedDraught = speedParts.join(' · ');
 
     return {
-      summary: `[VesselFinder Live Record: ${detailUrl}]\n${cleanText.slice(0, 2600)}`,
+      summary: `[VesselFinder Live AIS & Record: ${detailUrl}]\n${cleanText.slice(0, 2600)}`,
       sources,
       vesselFacts,
     };
@@ -534,24 +570,63 @@ async function fetchMagicPortVesselIntel(
     });
     if (!res.ok) return { summary: '', vesselFacts, source: null };
     const html = await res.text();
-    const decoded = decodeHtmlEntities(html);
+    const cleanBody = decodeHtmlEntities(
+      html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+    );
 
-    const ownerMatch = decoded.match(
+    const ownerMatch = cleanBody.match(
       /(?:^|[."]\s+)([A-Z0-9][A-Z0-9&,'()\/ -]{2,80}?)\s+is the registered owner of\s+([A-Z0-9 -]{2,50})/i
     );
-    const commMatch = decoded.match(
+    const commMatch = cleanBody.match(
       /(?:^|[."]\s+)([A-Z0-9][A-Z0-9&,'()\/ -]{2,80}?)\s+is the commercial manager of\s+([A-Z0-9 -]{2,50})/i
     );
-    const ismMatch = decoded.match(
+    const ismMatch = cleanBody.match(
       /(?:^|[."]\s+)([A-Z0-9][A-Z0-9&,'()\/ -]{2,80}?)\s+is the ISM manager of\s+([A-Z0-9 -]{2,50})/i
     );
-    const imoMatch = decoded.match(/\bIMO\s*([0-9]{7})\b/i);
-    const mmsiMatch = decoded.match(/\bMMSI\s*([0-9]{9})\b/i);
-    const titleName = decoded.match(/<title>([^<(]+)/i)?.[1]?.trim();
+    const imoMatch = cleanBody.match(/\bIMO\s*([0-9]{7})\b/i);
+    const mmsiMatch = cleanBody.match(/\bMMSI\s*([0-9]{9})\b/i);
+    const callSignMatch = cleanBody.match(/call sign\s+([A-Z0-9]{3,10})\b/i);
+    const gtMatch = cleanBody.match(/Gross Tonnage\s+([0-9,]+)/i);
+    const dwtMatch = cleanBody.match(/Deadweight\s+([0-9,]+\s*t)/i);
+    const loaMatch = cleanBody.match(/Length overall \(LOA\)\s+([0-9.]+\s*m)/i);
+    const beamMatch = cleanBody.match(/Beam\s+([0-9.]+\s*m)/i);
+    const destMatch = cleanBody.match(/en route to\s+([A-Z0-9\s()-]{2,50}?)\s*(?:\.|$)/i);
+    const titleName = html.match(/<title>([^<(]+)/i)?.[1]?.trim();
+
+    let sanctionsStatus: string | null = null;
+    if (/is currently not sanctioned/i.test(cleanBody)) {
+      sanctionsStatus = 'Not Sanctioned (300+ Global Watchlists Clear)';
+    } else if (/is sanctioned|sanctioned vessel|OFAC/i.test(cleanBody)) {
+      sanctionsStatus = 'Sanctions Alert Flagged (Verify Watchlist)';
+    }
+
+    const portsMatch = cleanBody.match(
+      /In the last 12 months, the vessel has visited\s+([^.]+?)\.\s+Full port call history/i
+    );
+    const portCallHistory = portsMatch?.[1]
+      ? portsMatch[1]
+          .split(/\s*,\s*(?=[A-Z]{2,})|\s+and\s+/)
+          .map((s) => s.trim())
+          .filter((s) => /\([A-Z]{5}\)/.test(s) || s.length > 3)
+          .slice(0, 8)
+      : [];
 
     if (titleName) vesselFacts.vesselName = titleName;
     if (imoMatch?.[1]) vesselFacts.imoNumber = imoMatch[1];
     if (mmsiMatch?.[1]) vesselFacts.mmsi = mmsiMatch[1];
+    if (callSignMatch?.[1]) vesselFacts.callSign = callSignMatch[1];
+    if (gtMatch?.[1]) vesselFacts.grossTonnage = gtMatch[1];
+    if (dwtMatch?.[1]) vesselFacts.dwt = dwtMatch[1];
+    if (loaMatch?.[1] && beamMatch?.[1]) {
+      vesselFacts.dimensions = `${loaMatch[1].trim()} × ${beamMatch[1].trim()}`;
+    }
+    if (destMatch?.[1]) vesselFacts.destination = destMatch[1].trim();
+    if (sanctionsStatus) vesselFacts.sanctionsStatus = sanctionsStatus;
+    if (portCallHistory.length) vesselFacts.portCallHistory = portCallHistory;
     if (ownerMatch?.[1]) vesselFacts.registeredOwner = ownerMatch[1].trim();
     if (commMatch?.[1]) vesselFacts.commercialOperator = commMatch[1].trim();
     if (ismMatch?.[1]) vesselFacts.ismManager = ismMatch[1].trim();
@@ -560,16 +635,87 @@ async function fetchMagicPortVesselIntel(
       ownerMatch ? `Registered Owner: ${ownerMatch[1].trim()}` : '',
       commMatch ? `Commercial Manager / Operator: ${commMatch[1].trim()}` : '',
       ismMatch ? `ISM / Technical Manager: ${ismMatch[1].trim()}` : '',
+      sanctionsStatus ? `Sanctions Screening: ${sanctionsStatus}` : '',
+      portCallHistory.length ? `Recent Port Calls (12m): ${portCallHistory.join('; ')}` : '',
     ].filter(Boolean);
 
     return {
       summary: summaryLines.length
-        ? `[MagicPort Vessel Ownership Registry: ${magicPortUrl}]\n${summaryLines.join('\n')}`
+        ? `[MagicPort Vessel Ownership & Sanctions Registry: ${magicPortUrl}]\n${summaryLines.join('\n')}`
         : '',
       vesselFacts,
       source: {
-        title: `MagicPort Registry (${vesselFacts.vesselName || 'Vessel Ownership'})`,
+        title: `MagicPort Registry (${vesselFacts.vesselName || 'Vessel Ownership & Sanctions'})`,
         url: magicPortUrl,
+      },
+    };
+  } catch {
+    return { summary: '', vesselFacts, source: null };
+  }
+}
+
+async function fetchMyShipTrackingIntel(
+  query: string,
+  imoHint?: string | null
+): Promise<{
+  summary: string;
+  vesselFacts: Partial<VesselDetails>;
+  source: GroundingSource | null;
+}> {
+  const vesselFacts: Partial<VesselDetails> = {};
+  try {
+    const searchTerm = (imoHint || normalizeAscii(query).replace(/^imo\s*/i, '')).trim();
+    const searchUrl = `https://www.myshiptracking.com/vessels?name=${encodeURIComponent(searchTerm)}`;
+    const searchRes = await fetch(searchUrl, {
+      signal: AbortSignal.timeout(4000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+    if (!searchRes.ok) return { summary: '', vesselFacts, source: null };
+    const searchHtml = await searchRes.text();
+    const vesselPath = searchHtml.match(/href="(\/vessels\/[^"]+imo-[0-9]{7}[^"]*)"/i)?.[1];
+    if (!vesselPath) return { summary: '', vesselFacts, source: null };
+
+    const detailUrl = `https://www.myshiptracking.com${vesselPath}`;
+    const detRes = await fetch(detailUrl, {
+      signal: AbortSignal.timeout(4000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+    if (!detRes.ok) return { summary: '', vesselFacts, source: null };
+    const detHtml = await detRes.text();
+    const clean = decodeHtmlEntities(
+      detHtml
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+    );
+
+    const imo = clean.match(/\bIMO\s+([0-9]{7})\b/i)?.[1];
+    const mmsi = clean.match(/\bMMSI\s+([0-9]{9})\b/i)?.[1];
+    const callSign = clean.match(/\bCall Sign\s+([A-Z0-9]{3,10})\b/i)?.[1];
+    const flag = clean.match(/\bFlag\s+([A-Za-z\s]{2,30}?)\s+Call Sign/i)?.[1]?.trim();
+    const size = clean.match(/\bSize\s+([0-9]+\s*x\s*[0-9]+\s*m)/i)?.[1];
+    const owner = clean.match(/\bOwner\s+([A-Za-z0-9&.,'() -]{3,70}?)\s+(?:Current Trip|Last|Photo)/i)?.[1]?.trim();
+
+    if (imo) vesselFacts.imoNumber = imo;
+    if (mmsi) vesselFacts.mmsi = mmsi;
+    if (callSign) vesselFacts.callSign = callSign;
+    if (flag) vesselFacts.flag = flag;
+    if (size) vesselFacts.dimensions = size.replace(/\s*x\s*/i, ' × ');
+    if (owner && !/^(---|-|N\/A)$/i.test(owner)) vesselFacts.registeredOwner = owner;
+
+    return {
+      summary: `[MyShipTracking Live AIS: ${detailUrl}]\n${clean.slice(0, 1400)}`,
+      vesselFacts,
+      source: {
+        title: `MyShipTracking AIS (${imo ? `IMO ${imo}` : query})`,
+        url: detailUrl,
       },
     };
   } catch {
@@ -726,6 +872,9 @@ async function fetchGleifIntel(query: string): Promise<{
   hqCity?: string;
   country?: string;
   legalName?: string;
+  leiCode?: string;
+  directParentName?: string;
+  ultimateParentName?: string;
 }> {
   try {
     const url = `https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]=${encodeURIComponent(
@@ -756,35 +905,91 @@ async function fetchGleifIntel(query: string): Promise<{
       ) ?? records[0];
     if (!rec?.attributes?.entity) return { summary: '', sources: [] };
     const ent = rec.attributes.entity;
+
+    // Fetch Level-2 Direct Parent & Ultimate Beneficial Parent from GLEIF (Lloyd's-style ownership hierarchy)
+    const fetchParentName = async (rel: 'direct-parent' | 'ultimate-parent') => {
+      try {
+        const pRes = await fetch(`https://api.gleif.org/api/v1/lei-records/${rec.id}/${rel}`, {
+          signal: AbortSignal.timeout(2500),
+          headers: { Accept: 'application/vnd.api+json' },
+        });
+        if (!pRes.ok) return undefined;
+        const pJson = (await pRes.json()) as {
+          data?: {
+            attributes?: {
+              entity?: { legalName?: { name?: string } };
+            };
+          };
+        };
+        return pJson.data?.attributes?.entity?.legalName?.name;
+      } catch {
+        return undefined;
+      }
+    };
+
+    const [directParentName, ultimateParentName] = await Promise.all([
+      fetchParentName('direct-parent'),
+      fetchParentName('ultimate-parent'),
+    ]);
+
+    const parentNotes = [
+      directParentName ? `Direct Parent: ${directParentName}` : '',
+      ultimateParentName ? `Ultimate Beneficial Parent: ${ultimateParentName}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
     return {
-      summary: `[GLEIF Legal Entity Registry]: Legal Name: ${
+      summary: `[GLEIF Multi-Tier Ownership Registry]: Legal Name: ${
         ent.legalName?.name ?? query
       }, HQ: ${ent.headquartersAddress?.city ?? ''}, ${
         ent.headquartersAddress?.country ?? ''
-      }, LEI: ${rec.id}`,
+      }, LEI: ${rec.id}${parentNotes ? `, ${parentNotes}` : ''}`,
       sources: [
         {
-          title: `GLEIF LEI Record (${rec.id})`,
+          title: `GLEIF LEI & Ownership Record (${rec.id})`,
           url: `https://search.gleif.org/#/record/${rec.id}`,
         },
       ],
       hqCity: ent.headquartersAddress?.city,
       country: ent.headquartersAddress?.country,
       legalName: ent.legalName?.name,
+      leiCode: rec.id,
+      directParentName,
+      ultimateParentName,
     };
   } catch {
     return { summary: '', sources: [] };
   }
 }
 
+const DEPT_SEARCH_KEYWORDS: Record<MaritimeDepartment, string> = {
+  management: '"managing director" OR CEO OR executive OR director',
+  ship_owner: '"ship owner" OR "registered owner" OR shipowner OR owner OR principal',
+  ship_management: '"ship management" OR "ISM manager" OR "fleet management" OR "vessel manager"',
+  technical: '"technical" OR "technical department" OR "technical superintendent" OR "fleet manager"',
+  catering: 'catering OR provisions OR victualling OR galley OR steward',
+  procurement: 'procurement OR purchasing OR "supply chain" OR spares',
+  chartering: 'chartering OR commercial OR fixtures OR broker',
+  operations: 'operations OR "fleet operations" OR "port operations"',
+  crewing: 'crewing OR manning OR "crew manager" OR seafarer',
+  general: 'contact OR info OR headquarters',
+};
+
 export async function runMaritimeIntelligenceSearch(params: {
   query: string;
   queryType: 'auto' | 'vessel' | 'company';
+  targetDepartment?: MaritimeDepartment | 'all';
   engines?: AiEngineId[];
 }): Promise<MaritimeSearchResponse> {
   const ai = getAiClient();
   const query = params.query.trim();
+  const targetDepartment = params.targetDepartment && params.targetDepartment !== 'all' ? params.targetDepartment : null;
   const activeEngines: string[] = [];
+
+  const focusHint = targetDepartment
+    ? `\n   - SPECIAL FOCUS DEPARTMENT REQUESTED BY USER: **${targetDepartment.replace('_', ' ').toUpperCase()}** (${DEPT_SEARCH_KEYWORDS[targetDepartment]}). Prioritize finding emails and leaders in this department.`
+    : '';
 
   const stage1Prompt = `
 You are a senior Maritime Intelligence & Corporate Verification Analyst.
@@ -794,15 +999,18 @@ Tasks:
 1. Determine if "${query}" is a specific vessel (ship/tanker/bulker/container/offshore) or a shipping/maritime company.
 2. If it is a vessel:
    - Identify IMO number, MMSI, Flag, Vessel Type, Build Year, DWT, Registered Owner, ISM/Technical Manager, and Commercial Operator.
-   - Focus contact discovery on the primary ISM Manager / Technical Manager / Commercial Operator (and mention the Registered Owner).
+   - Focus contact discovery on the primary ISM Manager / Technical Manager / Commercial Operator / Ship's Owner.
 3. Identify the primary shipping company's official corporate website URL, headquarters, fleet summary, maritime sector, and standard corporate email format (e.g. first.last@domain.com, flast@domain.com).
    On the very first line of your response, write:
    OFFICIAL_WEBSITE: <url>
 4. PRIORITIZE finding emails and leaders for:
-   - **Procurement / Purchasing / Supply Chain / Technical Spares** (purchasing@, procurement@, supply@, spares@, Head of Procurement, Purchasing Manager, Supply Chain Director).
-   - **Executive Management & Fleet Leadership** (CEO, Managing Director, CFO, Fleet Director, Technical Director, Marine Superintendent, DPA).
-   - **Chartering, Operations, & Crewing** desks.
-5. List any exact publicly observed emails AND the full names/titles of real Executive Management & Procurement leaders at the company.
+   - **Catering & Provisions** (catering@, provisions@, Catering Manager, Provisions / Victualling Buyer).
+   - **Ship Management / ISM Management** (shipmanagement@, ism@, Ship Management Director, Fleet Manager).
+   - **Technical Dept. & Marine Superintendents** (technical@, tech@, Technical Manager, Technical Superintendent, Fleet Director).
+   - **Ship's Owner / Registered Owner** (owner@, owners@, Ship Owner, Managing Owner, Principal).
+   - **Procurement / Purchasing / Supply Chain / Technical Spares** (purchasing@, procurement@, supply@, spares@, Head of Procurement, Purchasing Manager).
+   - **Executive Management, Chartering, Operations, & Crewing** desks.${focusHint}
+5. List any exact publicly observed emails AND the full names/titles of real leaders across these departments.
 `.trim();
 
   const tryGemini4 = Date.now() >= gemini4CooldownUntil;
@@ -882,16 +1090,27 @@ Tasks:
       ? fetchBingWebSearch(`${normalizeAscii(query)} shipping maritime official website email`)
       : fetchBingWebSearch(`${normalizeAscii(query)} vessel owner manager`);
 
+  const deptQueryBoost = targetDepartment ? ` ${DEPT_SEARCH_KEYWORDS[targetDepartment]}` : '';
   const bingCompanyExtraPromise =
     params.queryType === 'vessel'
       ? Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' })
-      : fetchBingWebSearch(`${normalizeAscii(query)} procurement chartering email contact Tel`);
+      : fetchBingWebSearch(
+          `${normalizeAscii(query)} ${
+            targetDepartment
+              ? DEPT_SEARCH_KEYWORDS[targetDepartment]
+              : 'catering OR "ship management" OR technical OR owner OR procurement OR chartering'
+          } email contact`
+        );
 
   const bingLinkedInLeadershipPromise =
     params.queryType === 'vessel'
       ? Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' })
       : fetchBingWebSearch(
-          `site:linkedin.com/in/ "${normalizeAscii(query)}" (procurement OR purchasing OR chartering OR "managing director" OR "fleet" OR "technical")`
+          `site:linkedin.com/in/ "${normalizeAscii(query)}" (${
+            targetDepartment
+              ? DEPT_SEARCH_KEYWORDS[targetDepartment]
+              : 'catering OR "ship management" OR technical OR owner OR procurement OR purchasing OR chartering OR "fleet"'
+          })${deptQueryBoost ? '' : ''}`
         );
 
   const [
@@ -899,8 +1118,10 @@ Tasks:
     secondaryResults,
     vfIntel,
     magicPortIntel,
+    mstIntel,
     wikiIntelRaw,
     gleifIntel,
+    ukChIntelPrimary,
     bingPrimary,
     bingExtra,
     bingLinkedIn,
@@ -921,6 +1142,13 @@ Tasks:
           source: null as GroundingSource | null,
         })
       : fetchMagicPortVesselIntel(query),
+    params.queryType === 'company'
+      ? Promise.resolve({
+          summary: '',
+          vesselFacts: {} as Partial<VesselDetails>,
+          source: null as GroundingSource | null,
+        })
+      : fetchMyShipTrackingIntel(query),
     params.queryType === 'vessel'
       ? Promise.resolve({
           summary: '',
@@ -929,16 +1157,24 @@ Tasks:
         })
       : fetchWikipediaAndWikidataIntel(query),
     fetchGleifIntel(query),
+    params.queryType === 'vessel'
+      ? Promise.resolve<UkCompaniesHouseResult>({
+          officers: [],
+          beneficialOwners: [],
+          source: null,
+        })
+      : fetchUkCompaniesHouseIntel(query),
     bingVesselOrCompanyPromise,
     bingCompanyExtraPromise,
     bingLinkedInLeadershipPromise,
   ]);
 
-  // Guard against unrelated Wikipedia matches when VesselFinder or MagicPort already confirmed this query is a vessel
+  // Guard against unrelated Wikipedia matches when VesselFinder, MagicPort, or MyShipTracking confirmed this query is a vessel
   const isConfirmedVessel = Boolean(
     vfIntel.vesselFacts.imoNumber ||
       magicPortIntel.vesselFacts.imoNumber ||
       magicPortIntel.vesselFacts.registeredOwner ||
+      mstIntel.vesselFacts.imoNumber ||
       params.queryType === 'vessel'
   );
   const wikiIntel =
@@ -951,34 +1187,86 @@ Tasks:
       : wikiIntelRaw;
 
   activeEngines.push(geminiResult.engineLabel);
-  if (bingPrimary.results.length > 0 || vfIntel.summary || magicPortIntel.summary) {
-    activeEngines.push('Live Web & Maritime Registries');
+  if (bingPrimary.results.length > 0 || vfIntel.summary || magicPortIntel.summary || mstIntel.summary) {
+    activeEngines.push('Live AIS & Maritime Registries');
   }
   for (const sec of secondaryResults) {
     activeEngines.push(sec.label);
   }
 
-  // Merge factual vessel metadata from VesselFinder + MagicPort
+  // Merge factual vessel metadata from VesselFinder + MagicPort + MyShipTracking
   const mergedVesselFacts: Partial<VesselDetails> = {
     vesselName:
       vfIntel.vesselFacts.vesselName ||
       magicPortIntel.vesselFacts.vesselName ||
+      mstIntel.vesselFacts.vesselName ||
       undefined,
-    imoNumber: vfIntel.vesselFacts.imoNumber || magicPortIntel.vesselFacts.imoNumber,
-    mmsi: vfIntel.vesselFacts.mmsi || magicPortIntel.vesselFacts.mmsi,
-    flag: vfIntel.vesselFacts.flag || magicPortIntel.vesselFacts.flag,
+    imoNumber:
+      vfIntel.vesselFacts.imoNumber ||
+      magicPortIntel.vesselFacts.imoNumber ||
+      mstIntel.vesselFacts.imoNumber,
+    mmsi:
+      vfIntel.vesselFacts.mmsi ||
+      magicPortIntel.vesselFacts.mmsi ||
+      mstIntel.vesselFacts.mmsi,
+    callSign:
+      vfIntel.vesselFacts.callSign ||
+      magicPortIntel.vesselFacts.callSign ||
+      mstIntel.vesselFacts.callSign,
+    flag:
+      vfIntel.vesselFacts.flag ||
+      magicPortIntel.vesselFacts.flag ||
+      mstIntel.vesselFacts.flag,
     vesselType: vfIntel.vesselFacts.vesselType || magicPortIntel.vesselFacts.vesselType,
     buildYear: vfIntel.vesselFacts.buildYear || magicPortIntel.vesselFacts.buildYear,
     dwt: vfIntel.vesselFacts.dwt || magicPortIntel.vesselFacts.dwt,
+    grossTonnage:
+      vfIntel.vesselFacts.grossTonnage || magicPortIntel.vesselFacts.grossTonnage,
+    dimensions:
+      vfIntel.vesselFacts.dimensions ||
+      magicPortIntel.vesselFacts.dimensions ||
+      mstIntel.vesselFacts.dimensions,
     registeredOwner:
       magicPortIntel.vesselFacts.registeredOwner ||
-      vfIntel.vesselFacts.registeredOwner,
+      vfIntel.vesselFacts.registeredOwner ||
+      mstIntel.vesselFacts.registeredOwner,
     ismManager:
       magicPortIntel.vesselFacts.ismManager || vfIntel.vesselFacts.ismManager,
     commercialOperator:
       magicPortIntel.vesselFacts.commercialOperator ||
       vfIntel.vesselFacts.commercialOperator,
+    aisPosition: vfIntel.vesselFacts.aisPosition,
+    aisLastReport: vfIntel.vesselFacts.aisLastReport,
+    destination: vfIntel.vesselFacts.destination || magicPortIntel.vesselFacts.destination,
+    eta: vfIntel.vesselFacts.eta,
+    lastPort: vfIntel.vesselFacts.lastPort,
+    speedDraught: vfIntel.vesselFacts.speedDraught,
+    sanctionsStatus: magicPortIntel.vesselFacts.sanctionsStatus,
+    portCallHistory: magicPortIntel.vesselFacts.portCallHistory,
   };
+
+  // Multi-Tier Corporate Hierarchy: resolve GLEIF LEI + UK Companies House PSC/Directors for Owner / Manager
+  const ownerLookupTarget =
+    mergedVesselFacts.registeredOwner || mergedVesselFacts.ismManager || mergedVesselFacts.commercialOperator;
+  const [ownerGleifIntel, ownerUkChIntel] = await Promise.all([
+    ownerLookupTarget && !gleifIntel.leiCode
+      ? fetchGleifIntel(cleanCompanyLegalName(ownerLookupTarget))
+      : Promise.resolve(null),
+    ownerLookupTarget && !ukChIntelPrimary.companyNumber
+      ? fetchUkCompaniesHouseIntel(cleanCompanyLegalName(ownerLookupTarget))
+      : Promise.resolve(null),
+  ]);
+  const effectiveGleif = gleifIntel.leiCode ? gleifIntel : (ownerGleifIntel ?? gleifIntel);
+  const effectiveUkCh = ukChIntelPrimary.companyNumber
+    ? ukChIntelPrimary
+    : (ownerUkChIntel ?? ukChIntelPrimary);
+
+  if (effectiveGleif.ultimateParentName || effectiveGleif.directParentName) {
+    mergedVesselFacts.beneficialOwner =
+      effectiveGleif.ultimateParentName || effectiveGleif.directParentName || undefined;
+  } else if (effectiveUkCh.beneficialOwners.length > 0) {
+    mergedVesselFacts.beneficialOwner = effectiveUkCh.beneficialOwners[0];
+  }
 
   const combinedResearchText = [
     geminiResult.text,
@@ -992,8 +1280,10 @@ Tasks:
     ...geminiResult.sources,
     ...vfIntel.sources,
     ...(magicPortIntel.source ? [magicPortIntel.source] : []),
+    ...(mstIntel.source ? [mstIntel.source] : []),
     ...wikiIntel.sources,
-    ...gleifIntel.sources,
+    ...effectiveGleif.sources,
+    ...(effectiveUkCh.source ? [effectiveUkCh.source] : []),
     ...bingPrimary.results.slice(0, 4).map((r) => ({ title: r.title, url: r.url })),
     ...bingExtra.results.slice(0, 3).map((r) => ({ title: r.title, url: r.url })),
   ]) {
@@ -1107,7 +1397,7 @@ Tasks:
     }
   }
 
-  // Step 2: Multi-engine Live Website Crawl + PDF/vCard + DNS MX/SPF/DMARC + RDAP + crt.sh + Wayback + Bing + DuckDuckGo + B2B Providers (Apollo/Hunter/Prospeo)
+  // Step 2: Multi-engine Live Website Crawl + PDF/vCard + DNS + RDAP + crt.sh + Wayback + Bing + DuckDuckGo + B2B + Lloyd's Compliance & AIS
   const [
     crawlResult,
     domainHealth,
@@ -1118,6 +1408,9 @@ Tasks:
     crtSubdomains,
     waybackIntel,
     initialB2bIntel,
+    classComplianceIntel,
+    datalasticPatch,
+    sanctionsResult,
   ] = await Promise.all([
     resolvedWebsite
       ? crawlCompanyWebsiteForEmails(resolvedWebsite)
@@ -1132,7 +1425,13 @@ Tasks:
         }),
     resolvedDomain ? inspectDomainHealth(resolvedDomain) : Promise.resolve(null),
     resolvedDomain
-      ? fetchBingWebSearch(`"@${resolvedDomain}" procurement OR chartering OR contact email`)
+      ? fetchBingWebSearch(
+          `"@${resolvedDomain}" ${
+            targetDepartment
+              ? DEPT_SEARCH_KEYWORDS[targetDepartment]
+              : 'catering OR "ship management" OR technical OR owner OR procurement OR chartering'
+          } email`
+        )
       : Promise.resolve({ results: [], emails: [], signatures: [], phones: [], summary: '' }),
     resolvedDomain
       ? fetchBingWebSearch(`"@${resolvedDomain}" "Tel" OR "Mobile" OR "Direct" OR "Regards" OR filetype:pdf`)
@@ -1153,14 +1452,70 @@ Tasks:
       ? fetchWaybackDomainIntel(resolvedDomain)
       : Promise.resolve({ emails: [], signatures: [], phones: [], archivedUrls: [] }),
     resolvedDomain
-      ? fetchAllB2bDomainIntel(resolvedDomain)
+      ? fetchAllB2bDomainIntel(resolvedDomain, targetDepartment ?? 'all')
       : Promise.resolve<B2bDomainEnrichmentResult>({
           contacts: [],
           companyPatch: {},
           activeProviders: [],
           sources: [],
         }),
+    isConfirmedVessel
+      ? fetchVesselClassComplianceOsint(
+          mergedVesselFacts.imoNumber,
+          mergedVesselFacts.vesselName || query
+        )
+      : Promise.resolve<VesselClassComplianceResult>({ sources: [] }),
+    isConfirmedVessel
+      ? fetchDatalasticVesselIntel(
+          mergedVesselFacts.imoNumber,
+          mergedVesselFacts.vesselName || query
+        )
+      : Promise.resolve(null),
+    screenMaritimeSanctions({
+      imoNumber: mergedVesselFacts.imoNumber,
+      vesselName: mergedVesselFacts.vesselName || (isConfirmedVessel ? query : null),
+      entities: [
+        query,
+        mergedVesselFacts.registeredOwner,
+        mergedVesselFacts.ismManager,
+        mergedVesselFacts.commercialOperator,
+        effectiveGleif.ultimateParentName,
+        effectiveGleif.directParentName,
+        ...effectiveUkCh.beneficialOwners,
+      ],
+      magicPortSanctions: mergedVesselFacts.sanctionsStatus,
+    }),
   ]);
+
+  if (datalasticPatch) {
+    mergedVesselFacts.imoNumber = mergedVesselFacts.imoNumber || datalasticPatch.imoNumber;
+    mergedVesselFacts.mmsi = mergedVesselFacts.mmsi || datalasticPatch.mmsi;
+    mergedVesselFacts.callSign = mergedVesselFacts.callSign || datalasticPatch.callSign;
+    mergedVesselFacts.vesselName = mergedVesselFacts.vesselName || datalasticPatch.vesselName;
+    mergedVesselFacts.flag = mergedVesselFacts.flag || datalasticPatch.flag;
+    mergedVesselFacts.vesselType = mergedVesselFacts.vesselType || datalasticPatch.vesselType;
+    mergedVesselFacts.buildYear = mergedVesselFacts.buildYear || datalasticPatch.buildYear;
+    mergedVesselFacts.dwt = mergedVesselFacts.dwt || datalasticPatch.dwt;
+    mergedVesselFacts.grossTonnage =
+      mergedVesselFacts.grossTonnage || datalasticPatch.grossTonnage;
+    mergedVesselFacts.dimensions = mergedVesselFacts.dimensions || datalasticPatch.dimensions;
+    mergedVesselFacts.aisPosition = mergedVesselFacts.aisPosition || datalasticPatch.aisPosition;
+    mergedVesselFacts.destination = mergedVesselFacts.destination || datalasticPatch.destination;
+    mergedVesselFacts.eta = mergedVesselFacts.eta || datalasticPatch.eta;
+    mergedVesselFacts.speedDraught =
+      mergedVesselFacts.speedDraught || datalasticPatch.speedDraught;
+  }
+
+  for (const s of [...classComplianceIntel.sources, ...sanctionsResult.sources]) {
+    allSourcesMap.set(s.url, s);
+  }
+
+  const aisBehavior = analyzeAisBehavior({
+    aisLastReport: mergedVesselFacts.aisLastReport,
+    destination: mergedVesselFacts.destination,
+    speedDraught: mergedVesselFacts.speedDraught,
+    sanctionsStatus: sanctionsResult.summaryEn,
+  });
 
   // Handle corporate domain redirects (e.g. pomaritime.com -> dpworld.com)
   const redirectedDomain = extractDomainFromUrl(crawlResult.finalWebsiteUrl);
@@ -1250,10 +1605,11 @@ Detected official domain: "${effectiveDomain || 'Unknown'}"
 === MULTI-ENGINE AI RESEARCH ===
 ${combinedResearchText || 'None (use live registries below)'}
 ${vfIntel.summary ? `\n=== VESSELFINDER LIVE RECORD ===\n${vfIntel.summary}` : ''}
-${magicPortIntel.summary ? `\n=== MAGICPORT OWNERSHIP REGISTRY ===\n${magicPortIntel.summary}` : ''}
+${magicPortIntel.summary ? `\n=== MAGICPORT OWNERSHIP & SANCTIONS REGISTRY ===\n${magicPortIntel.summary}` : ''}
+${mstIntel.summary ? `\n=== MYSHIPTRACKING LIVE AIS ===\n${mstIntel.summary}` : ''}
 ${wikiIntel.summary ? `\n=== WIKIPEDIA / WIKIDATA ===\n${wikiIntel.summary}` : ''}
 ${operatorWikiIntel.summary ? `\n=== OPERATOR WIKIPEDIA / WIKIDATA ===\n${operatorWikiIntel.summary}` : ''}
-${gleifIntel.summary ? `\n=== GLEIF CORPORATE REGISTRY ===\n${gleifIntel.summary}` : ''}
+${effectiveGleif.summary ? `\n=== GLEIF CORPORATE & BENEFICIAL OWNERSHIP REGISTRY ===\n${effectiveGleif.summary}` : ''}
 ${bingPrimary.summary ? `\n=== LIVE WEB SEARCH SNIPPETS ===\n${bingPrimary.summary}` : ''}
 ${operatorBing.summary ? `\n=== OPERATOR WEB SNIPPETS ===\n${operatorBing.summary}` : ''}
 ${signatureEmailSearch.summary ? `\n=== DOMAIN SIGNATURE & CORRESPONDENCE CITATIONS ===\n${signatureEmailSearch.summary}` : ''}
@@ -1278,7 +1634,7 @@ CRITICAL RULES:
 3. Attach exact observed \`phone\` and \`emailSignature\` ONLY when genuinely present in the crawled HTML, JSON-LD, signature blocks, or web snippets above. NEVER fabricate or guess phone numbers or email signatures.
 4. If an executive/manager's exact email was NOT observed verbatim on the website, set \`email: null\` and \`isInferredPattern: false\`, AND fill \`corporateEmailPattern\` (e.g. "first.last@${effectiveDomain || 'domain.com'}") so the verification engine can derive and check their corporate pattern separately!
 5. Provide accurate Arabic translations alongside English maritime terms (\`overviewAr\`, \`overviewEn\`, \`roleAr\`, \`nameAr\`, \`companyNameAr\`).
-6. Classify every contact's \`department\` accurately: 'management' | 'chartering' | 'operations' | 'technical' | 'crewing' | 'procurement' | 'general'.
+6. Classify every contact's \`department\` accurately: 'management' | 'ship_owner' | 'ship_management' | 'technical' | 'catering' | 'procurement' | 'chartering' | 'operations' | 'crewing' | 'general'.
 `.trim();
 
   const runSynthesis = (modelName: string, level: ThinkingLevel) => {
@@ -1301,13 +1657,17 @@ CRITICAL RULES:
                   vesselName: { type: Type.STRING },
                   imoNumber: { type: Type.STRING, nullable: true },
                   mmsi: { type: Type.STRING, nullable: true },
+                  callSign: { type: Type.STRING, nullable: true },
                   flag: { type: Type.STRING, nullable: true },
                   vesselType: { type: Type.STRING, nullable: true },
                   buildYear: { type: Type.STRING, nullable: true },
                   dwt: { type: Type.STRING, nullable: true },
+                  grossTonnage: { type: Type.STRING, nullable: true },
                   registeredOwner: { type: Type.STRING, nullable: true },
+                  beneficialOwner: { type: Type.STRING, nullable: true },
                   ismManager: { type: Type.STRING, nullable: true },
                   commercialOperator: { type: Type.STRING, nullable: true },
+                  classSociety: { type: Type.STRING, nullable: true },
                 },
                 required: ['vesselName'],
               },
@@ -1341,11 +1701,14 @@ CRITICAL RULES:
                       type: Type.STRING,
                       enum: [
                         'management',
+                        'ship_owner',
+                        'ship_management',
+                        'technical',
+                        'catering',
+                        'procurement',
                         'chartering',
                         'operations',
-                        'technical',
                         'crewing',
-                        'procurement',
                         'general',
                       ],
                     },
@@ -1413,6 +1776,29 @@ CRITICAL RULES:
   );
 
   if (parsed.vessel || hasAnyVesselFacts) {
+    const resolvedOwner =
+      parsed.vessel?.registeredOwner || mergedVesselFacts.registeredOwner || null;
+    const resolvedIsm =
+      parsed.vessel?.ismManager || mergedVesselFacts.ismManager || null;
+    const resolvedOp =
+      parsed.vessel?.commercialOperator || mergedVesselFacts.commercialOperator || null;
+    const resolvedUbo =
+      mergedVesselFacts.beneficialOwner || parsed.vessel?.beneficialOwner || null;
+
+    const ownershipChain = Array.from(
+      new Set(
+        [
+          resolvedOwner ? `Registered Owner: ${resolvedOwner}` : null,
+          resolvedIsm ? `ISM Technical Manager: ${resolvedIsm}` : null,
+          resolvedOp ? `Commercial Operator: ${resolvedOp}` : null,
+          resolvedUbo ? `Ultimate Parent / UBO: ${resolvedUbo}` : null,
+          effectiveUkCh.beneficialOwners.length > 0
+            ? `UK PSC: ${effectiveUkCh.beneficialOwners.join(', ')}`
+            : null,
+        ].filter((v): v is string => Boolean(v))
+      )
+    );
+
     parsed.vessel = {
       vesselName:
         parsed.vessel?.vesselName ||
@@ -1420,17 +1806,37 @@ CRITICAL RULES:
         query,
       imoNumber: parsed.vessel?.imoNumber || mergedVesselFacts.imoNumber || null,
       mmsi: parsed.vessel?.mmsi || mergedVesselFacts.mmsi || null,
+      callSign: mergedVesselFacts.callSign || parsed.vessel?.callSign || null,
       flag: parsed.vessel?.flag || mergedVesselFacts.flag || null,
       vesselType: parsed.vessel?.vesselType || mergedVesselFacts.vesselType || null,
       buildYear: parsed.vessel?.buildYear || mergedVesselFacts.buildYear || null,
       dwt: parsed.vessel?.dwt || mergedVesselFacts.dwt || null,
-      registeredOwner:
-        parsed.vessel?.registeredOwner || mergedVesselFacts.registeredOwner || null,
-      ismManager: parsed.vessel?.ismManager || mergedVesselFacts.ismManager || null,
-      commercialOperator:
-        parsed.vessel?.commercialOperator ||
-        mergedVesselFacts.commercialOperator ||
-        null,
+      grossTonnage: mergedVesselFacts.grossTonnage || parsed.vessel?.grossTonnage || null,
+      dimensions: mergedVesselFacts.dimensions || null,
+      registeredOwner: resolvedOwner,
+      beneficialOwner: resolvedUbo,
+      ismManager: resolvedIsm,
+      commercialOperator: resolvedOp,
+      classSociety:
+        classComplianceIntel.classSociety || parsed.vessel?.classSociety || null,
+      piClub: classComplianceIntel.piClub || null,
+      shipbuilder: classComplianceIntel.shipbuilder || null,
+      pscSummary: classComplianceIntel.pscSummary || null,
+      aisPosition: mergedVesselFacts.aisPosition || null,
+      aisLastReport: mergedVesselFacts.aisLastReport || null,
+      aisRiskStatus:
+        isConfirmedVessel || mergedVesselFacts.aisLastReport ? aisBehavior.status : null,
+      aisRiskNoteAr:
+        isConfirmedVessel || mergedVesselFacts.aisLastReport ? aisBehavior.noteAr : null,
+      aisRiskNoteEn:
+        isConfirmedVessel || mergedVesselFacts.aisLastReport ? aisBehavior.noteEn : null,
+      destination: mergedVesselFacts.destination || null,
+      eta: mergedVesselFacts.eta || null,
+      lastPort: mergedVesselFacts.lastPort || null,
+      speedDraught: mergedVesselFacts.speedDraught || null,
+      sanctionsStatus: sanctionsResult.summaryEn,
+      portCallHistory: mergedVesselFacts.portCallHistory ?? [],
+      ownershipChain,
     };
   }
 
@@ -1438,7 +1844,7 @@ CRITICAL RULES:
   if (!parsed.company?.companyName) {
     const inferredCompanyName =
       primaryOperatorRaw ||
-      gleifIntel.legalName ||
+      effectiveGleif.legalName ||
       (effectiveDomain ? effectiveDomain.split('.')[0].toUpperCase() : query);
 
     parsed.queryType = parsed.vessel ? 'vessel' : 'company';
@@ -1446,8 +1852,8 @@ CRITICAL RULES:
       companyName: inferredCompanyName,
       officialWebsite: effectiveWebsite,
       officialDomain: effectiveDomain,
-      headquarters: gleifIntel.hqCity || null,
-      country: gleifIntel.country || null,
+      headquarters: effectiveGleif.hqCity || null,
+      country: effectiveGleif.country || null,
       maritimeSector: parsed.vessel?.vesselType || 'Maritime Shipping & Fleet Operations',
     };
   }
@@ -1506,9 +1912,15 @@ CRITICAL RULES:
     finalWebsiteAligned = `https://www.${finalOfficialDomain}`;
     const [reCrawl, reBing, reSigBing, reB2b] = await Promise.all([
       crawlCompanyWebsiteForEmails(finalWebsiteAligned),
-      fetchBingWebSearch(`"@${finalOfficialDomain}" procurement OR chartering OR contact email`),
+      fetchBingWebSearch(
+        `"@${finalOfficialDomain}" ${
+          targetDepartment
+            ? DEPT_SEARCH_KEYWORDS[targetDepartment]
+            : 'catering OR "ship management" OR technical OR owner OR procurement OR chartering'
+        } email`
+      ),
       fetchBingWebSearch(`"@${finalOfficialDomain}" "Tel" OR "Mobile" OR "Direct" OR "Regards" OR filetype:pdf`),
-      fetchAllB2bDomainIntel(finalOfficialDomain),
+      fetchAllB2bDomainIntel(finalOfficialDomain, targetDepartment ?? 'all'),
     ]);
     if (reCrawl.emails.length > 0 || reCrawl.crawledPages.length > 0) {
       activeCrawlResult = reCrawl;
@@ -1525,7 +1937,7 @@ CRITICAL RULES:
     }
     absorbSignatureContexts([...reBing.signatures, ...reSigBing.signatures]);
   } else if (finalOfficialDomain && !resolvedDomain) {
-    b2bIntel = await fetchAllB2bDomainIntel(finalOfficialDomain);
+    b2bIntel = await fetchAllB2bDomainIntel(finalOfficialDomain, targetDepartment ?? 'all');
   }
 
   for (const s of b2bIntel.sources) {
@@ -1546,6 +1958,9 @@ CRITICAL RULES:
   );
 
   const classifyEmailDept = (local: string): MaritimeContact['department'] => {
+    if (/catering|provision|victual|galley|steward/i.test(local)) return 'catering';
+    if (/ship.?manage|shipmanagement|\bism\b|fleet.?manage/i.test(local)) return 'ship_management';
+    if (/ship.?owner|owners?\b|principal|ownership/i.test(local)) return 'ship_owner';
     if (/charter|commerc|fixture/i.test(local)) return 'chartering';
     if (/ops|operat|voyage|port/i.test(local)) return 'operations';
     if (/tech|fleet|super|safety|hseq|vet/i.test(local)) return 'technical';
@@ -1699,6 +2114,22 @@ CRITICAL RULES:
     }
   }
 
+  // Add verified active Directors / Officers from UK Companies House statutory registry
+  for (const officer of effectiveUkCh.officers) {
+    if (!existingNamesSet.has(officer.name.toLowerCase())) {
+      rawContacts.push({
+        name: officer.name,
+        role: officer.role,
+        department: classifyEmailDept(officer.role),
+        email: null,
+        isInferredPattern: true,
+        sourceUrl: effectiveUkCh.companyUrl ?? null,
+        sourceNote: `UK Companies House Registry (${effectiveUkCh.companyNumber})`,
+      });
+      existingNamesSet.add(officer.name.toLowerCase());
+    }
+  }
+
   // Derive pattern-based corporate emails for named executives discovered via Crawl/LinkedIn/AI (GetProspect-style)
   if (finalOfficialDomain) {
     for (const c of rawContacts) {
@@ -1729,6 +2160,38 @@ CRITICAL RULES:
       department: MaritimeContact['department'];
     }> = [
       {
+        local: 'catering',
+        name: 'Catering & Provisions Desk',
+        nameAr: 'قسم الإعاشة والتموين البحري',
+        role: 'Catering, Provisions & Ship Victualling',
+        roleAr: 'تموين السفن والإعاشة والمواد الغذائية',
+        department: 'catering',
+      },
+      {
+        local: 'shipmanagement',
+        name: 'Ship Management & ISM Desk',
+        nameAr: 'إدارة السفن والعمليات الفنية (ISM)',
+        role: 'Ship Management & Fleet Administration',
+        roleAr: 'إدارة السفن والإشراف البحري',
+        department: 'ship_management',
+      },
+      {
+        local: 'technical',
+        name: 'Technical Dept. & Fleet Superintendents',
+        nameAr: 'القسم الفني وإدارة الأسطول',
+        role: 'Technical Department / Fleet Superintendents',
+        roleAr: 'القسم الفني والهندسي وصيانة الأسطول',
+        department: 'technical',
+      },
+      {
+        local: 'owners',
+        name: "Ship's Owner / Principal Desk",
+        nameAr: 'مكتب مالك السفينة والملاك',
+        role: "Ship's Owner / Registered Principal",
+        roleAr: 'مكتب ملاك السفن والإدارة المالكة',
+        department: 'ship_owner',
+      },
+      {
         local: 'procurement',
         name: 'Procurement & Purchasing Desk',
         nameAr: 'إدارة المشتريات والتوريد البحري',
@@ -1751,14 +2214,6 @@ CRITICAL RULES:
         role: 'Ship Supply & Vendors',
         roleAr: 'توريد السفن والموردين',
         department: 'procurement',
-      },
-      {
-        local: 'technical',
-        name: 'Fleet Technical Management',
-        nameAr: 'الإدارة الفنية والأسطول',
-        role: 'Technical Director / Fleet Superintendents',
-        roleAr: 'الإدارة الفنية والهندسية وصيانة الأسطول',
-        department: 'technical',
       },
       {
         local: 'chartering',
@@ -1831,6 +2286,17 @@ CRITICAL RULES:
 
   const osintToolsUsed = [
     ...b2bIntel.activeProviders.map((p) => providerLabelMap[p]),
+    ...(vfIntel.summary ? ['VesselFinder Live AIS'] : []),
+    ...(magicPortIntel.summary ? ['MagicPort Ownership & Sanctions'] : []),
+    ...(mstIntel.summary ? ['MyShipTracking AIS'] : []),
+    ...(datalasticPatch ? ['Datalastic Live AIS'] : []),
+    ...(isConfirmedVessel || mergedVesselFacts.aisLastReport
+      ? ['AIS Behavioral & Dark-Period Analyzer']
+      : []),
+    ...sanctionsResult.toolsUsed,
+    ...(effectiveGleif.leiCode ? ['GLEIF Multi-Tier Ownership'] : []),
+    ...(effectiveUkCh.companyNumber ? ['UK Companies House PSC & Directors'] : []),
+    ...(classComplianceIntel.sources.length > 0 ? ['IACS Class, P&I & PSC Registry OSINT'] : []),
     'Website & Sitemap Crawler',
     'PDF / vCard Extractor',
     'DNS MX / SPF / DMARC + SMTP Probe',
@@ -1912,6 +2378,11 @@ CRITICAL RULES:
     invalid: 3,
   };
   verifiedContacts.sort((a, b) => {
+    if (targetDepartment) {
+      const aMatch = a.department === targetDepartment ? 0 : 1;
+      const bMatch = b.department === targetDepartment ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+    }
     const rankA = a.verification ? (verdictRank[a.verification.verdict] ?? 4) : 5;
     const rankB = b.verification ? (verdictRank[b.verification.verdict] ?? 4) : 5;
     if (rankA !== rankB) return rankA - rankB;
@@ -1931,13 +2402,28 @@ CRITICAL RULES:
       headquarters:
         parsed.company?.headquarters ??
         b2bIntel.companyPatch.headquarters ??
-        gleifIntel.hqCity ??
+        effectiveGleif.hqCity ??
         null,
       country:
-        parsed.company?.country ?? b2bIntel.companyPatch.country ?? gleifIntel.country ?? null,
+        parsed.company?.country ??
+        b2bIntel.companyPatch.country ??
+        effectiveGleif.country ??
+        null,
       fleetSummary: parsed.company?.fleetSummary ?? null,
       maritimeSector: parsed.company?.maritimeSector ?? null,
       corporateEmailPattern: resolvedCorporatePattern,
+      leiCode: effectiveGleif.leiCode ?? null,
+      parentGroup:
+        effectiveGleif.ultimateParentName ||
+        effectiveGleif.directParentName ||
+        effectiveUkCh.beneficialOwners[0] ||
+        null,
+      ukCompanyNumber: effectiveUkCh.companyNumber ?? null,
+      beneficialOwners:
+        effectiveUkCh.beneficialOwners.length > 0
+          ? effectiveUkCh.beneficialOwners
+          : undefined,
+      sanctionsScreening: sanctionsResult.summaryEn,
       overviewAr: parsed.company?.overviewAr ?? null,
       overviewEn: parsed.company?.overviewEn ?? b2bIntel.companyPatch.overviewEn ?? null,
     },
