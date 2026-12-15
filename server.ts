@@ -12,6 +12,7 @@ import {
   getConfiguredB2bProviders,
 } from './src/server/b2bProviders.ts';
 import {
+  extractDomainEmailsAndPhones,
   findPersonCorporateEmail,
   runMaritimeIntelligenceSearch,
   verifyEmailsWithWebSearch,
@@ -183,6 +184,40 @@ app.post('/api/email/find-person', async (req, res) => {
     res.status(500).json({
       error: errorObj?.message || 'فشل البحث عن بريد الموظف',
     });
+  }
+});
+
+app.post('/api/domain/extract', async (req, res) => {
+  try {
+    const rawDomain = typeof req.body?.domain === 'string' ? req.body.domain.trim() : '';
+    const normalized = rawDomain
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/^www\./, '')
+      .split('/')[0]
+      .split(':')[0]
+      .trim();
+
+    if (
+      !normalized ||
+      normalized.length > 253 ||
+      !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+        normalized
+      )
+    ) {
+      res.status(400).json({
+        error: 'يرجى إدخال نطاق (Domain) صالح مثل: oldendorff.com أو bahri.sa',
+      });
+      return;
+    }
+
+    const data = await extractDomainEmailsAndPhones(normalized);
+    res.json(data);
+  } catch (err: unknown) {
+    const errorObj = err as { message?: string };
+    console.error('[Domain Extract Error]', errorObj?.message);
+    const msg = errorObj?.message || 'فشل استخراج الإيميلات وأرقام الهاتف من النطاق.';
+    res.status(/صالح|valid/i.test(msg) ? 400 : 500).json({ error: msg });
   }
 });
 

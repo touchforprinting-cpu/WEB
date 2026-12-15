@@ -1,6 +1,8 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import crypto from 'node:crypto';
 import type {
+  DomainExtractedEntry,
+  DomainExtractResponse,
   GroundingSource,
   MaritimeContact,
   MaritimeDepartment,
@@ -51,6 +53,19 @@ function normalizeAscii(input: string): string {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
+}
+
+function classifyEmailDept(local: string): MaritimeContact['department'] {
+  if (/catering|provision|victual|galley|steward/i.test(local)) return 'catering';
+  if (/ship.?manage|shipmanagement|\bism\b|fleet.?manage/i.test(local)) return 'ship_management';
+  if (/ship.?owner|owners?\b|principal|ownership/i.test(local)) return 'ship_owner';
+  if (/charter|commerc|fixture/i.test(local)) return 'chartering';
+  if (/ops|operat|voyage|port/i.test(local)) return 'operations';
+  if (/tech|fleet|super|safety|hseq|vet/i.test(local)) return 'technical';
+  if (/crew|manning|hr|recruit|cadet/i.test(local)) return 'crewing';
+  if (/purchas|procure|supply|spare|bunker|vendor|psm/i.test(local)) return 'procurement';
+  if (/exec|ceo|director|manage|board|presid/i.test(local)) return 'management';
+  return 'general';
 }
 
 const GENERIC_COMPANY_TOKENS = new Set([
@@ -1957,19 +1972,6 @@ CRITICAL RULES:
       .filter((e): e is string => Boolean(e))
   );
 
-  const classifyEmailDept = (local: string): MaritimeContact['department'] => {
-    if (/catering|provision|victual|galley|steward/i.test(local)) return 'catering';
-    if (/ship.?manage|shipmanagement|\bism\b|fleet.?manage/i.test(local)) return 'ship_management';
-    if (/ship.?owner|owners?\b|principal|ownership/i.test(local)) return 'ship_owner';
-    if (/charter|commerc|fixture/i.test(local)) return 'chartering';
-    if (/ops|operat|voyage|port/i.test(local)) return 'operations';
-    if (/tech|fleet|super|safety|hseq|vet/i.test(local)) return 'technical';
-    if (/crew|manning|hr|recruit|cadet/i.test(local)) return 'crewing';
-    if (/purchas|procure|supply|spare|bunker|vendor|psm/i.test(local)) return 'procurement';
-    if (/exec|ceo|director|manage|board|presid/i.test(local)) return 'management';
-    return 'general';
-  };
-
   // Add all directly crawled emails from official website HTML (with signature & phone context when captured)
   for (const crawledEmail of activeCrawlResult.emails) {
     if (!existingEmailSet.has(crawledEmail)) {
@@ -2748,5 +2750,313 @@ export async function findPersonCorporateEmail(params: {
       null,
     linkedinProfileUrl,
     webSources: webSources.slice(0, 10),
+  };
+}
+
+function isUnsafeHostOrIp(host: string): boolean {
+  const lower = host.toLowerCase();
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.arpa') ||
+    /^\d{1,3}(?:\.\d{1,3}){3}$/.test(lower) ||
+    lower.includes(':')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function extractDomainEmailsAndPhones(
+  rawDomain: string
+): Promise<DomainExtractResponse> {
+  const cleanDomain = rawDomain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split('/')[0]
+    .split(':')[0]
+    .trim();
+
+  if (
+    !cleanDomain ||
+    cleanDomain.length > 253 ||
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(
+      cleanDomain
+    ) ||
+    isUnsafeHostOrIp(cleanDomain)
+  ) {
+    throw new Error('يرجى إدخال نطاق إنترنت صالح (مثال: oldendorff.com).');
+  }
+
+  const [
+    crawl,
+    domainHealth,
+    b2bIntel,
+    bingPhoneSearch,
+    bingDeptSearch,
+    ddgSearch,
+    rdapIntel,
+    waybackIntel,
+    crtSubdomains,
+  ] = await Promise.all([
+    crawlCompanyWebsiteForEmails(`https://${cleanDomain}`),
+    inspectDomainHealth(cleanDomain),
+    fetchAllB2bDomainIntel(cleanDomain, 'all'),
+    fetchBingWebSearch(
+      `"@${cleanDomain}" ("Tel" OR "Phone" OR "Mob" OR "Mobile" OR "Direct" OR "Fax" OR "+")`
+    ),
+    fetchBingWebSearch(
+      `"@${cleanDomain}" (catering OR procurement OR chartering OR technical OR management OR operations OR info) email`
+    ),
+    fetchDuckDuckGoSearch(`"@${cleanDomain}"`),
+    fetchRdapDomainIntel(cleanDomain),
+    fetchWaybackDomainIntel(cleanDomain),
+    fetchCrtShSubdomains(cleanDomain),
+  ]);
+
+  const redirectedHost = extractDomainFromUrl(crawl.finalWebsiteUrl);
+  const effectiveDomains = new Set<string>([cleanDomain]);
+  if (redirectedHost && !AGGREGATOR_OR_NON_CORP_RE.test(redirectedHost)) {
+    effectiveDomains.add(redirectedHost);
+  }
+
+  const matchesTargetDomain = (email: string) => {
+    const dom = email.split('@')[1]?.toLowerCase() ?? '';
+    for (const target of effectiveDomains) {
+      if (dom === target || dom.endsWith(`.${target}`)) return true;
+    }
+    return false;
+  };
+
+  // Merge signature / phone contexts by email
+  const sigMap = new Map<string, EmailSignatureContext>(
+    Object.entries(crawl.emailSignatures)
+  );
+  for (const sig of [
+    ...bingPhoneSearch.signatures,
+    ...bingDeptSearch.signatures,
+    ...ddgSearch.signatures,
+    ...waybackIntel.signatures,
+  ]) {
+    const key = sig.email.toLowerCase();
+    const prev = sigMap.get(key);
+    if (
+      !prev ||
+      sig.phones.length > prev.phones.length ||
+      sig.signatureSnippet.length > prev.signatureSnippet.length
+    ) {
+      sigMap.set(key, {
+        ...sig,
+        phones: Array.from(new Set([...(prev?.phones ?? []), ...sig.phones])),
+      });
+    } else if (sig.phones.length > 0) {
+      prev.phones = Array.from(new Set([...prev.phones, ...sig.phones]));
+    }
+  }
+
+  const b2bByEmail = new Map<
+    string,
+    (typeof b2bIntel.contacts)[number]
+  >();
+  for (const c of b2bIntel.contacts) {
+    if (!c.email) continue;
+    const key = c.email.trim().toLowerCase();
+    if (!b2bByEmail.has(key)) b2bByEmail.set(key, c);
+  }
+
+  const siteEmailSet = new Set(
+    crawl.emails.map((e) => e.trim().toLowerCase()).filter(matchesTargetDomain)
+  );
+  const webEmailSet = new Set(
+    [
+      ...bingPhoneSearch.emails,
+      ...bingDeptSearch.emails,
+      ...ddgSearch.emails,
+      ...rdapIntel.emails,
+      ...waybackIntel.emails,
+    ]
+      .map((e) => e.trim().toLowerCase())
+      .filter(matchesTargetDomain)
+  );
+
+  const allEmails = Array.from(
+    new Set([
+      ...Array.from(b2bByEmail.keys()).filter(matchesTargetDomain),
+      ...Array.from(siteEmailSet),
+      ...Array.from(sigMap.keys()).filter(matchesTargetDomain),
+      ...Array.from(webEmailSet),
+    ])
+  ).slice(0, 45);
+
+  const dedupeValidPhones = (rawList: Array<string | null | undefined>): string[] => {
+    const byKey = new Map<string, string>();
+    for (const raw of rawList) {
+      if (!raw) continue;
+      const trimmed = raw.trim();
+      if (trimmed.length < 6 || /[*xX]{3,}/.test(trimmed)) continue;
+      const digits = trimmed.replace(/\(\s*0\s*\)/g, '').replace(/\D/g, '');
+      if (digits.length < 7) continue;
+      const key = digits.slice(-9);
+      const prev = byKey.get(key);
+      if (!prev || (!prev.startsWith('+') && trimmed.startsWith('+'))) {
+        byKey.set(key, trimmed);
+      }
+    }
+    return Array.from(byKey.values());
+  };
+
+  const rawEntries = allEmails.map((email) => {
+    const b2b = b2bByEmail.get(email);
+    const sig = sigMap.get(email);
+    const pairedPhones = dedupeValidPhones([
+      b2b?.directPhone,
+      b2b?.phone,
+      ...(sig?.phones ?? []),
+    ]);
+    const isOnSite = siteEmailSet.has(email) || Boolean(b2b?.verified);
+    const isCited = isOnSite || webEmailSet.has(email) || Boolean(sig) || Boolean(b2b);
+
+    let sourceLabel = 'Web OSINT Search';
+    if (b2b && siteEmailSet.has(email)) {
+      sourceLabel = `${b2b.provider.toUpperCase()} + Official Site`;
+    } else if (b2b) {
+      sourceLabel = `${b2b.provider.toUpperCase()} B2B`;
+    } else if (siteEmailSet.has(email)) {
+      sourceLabel = sig?.pageUrl?.toLowerCase().endsWith('.pdf')
+        ? 'Official PDF Document'
+        : sig?.pageUrl?.toLowerCase().endsWith('.vcf')
+          ? 'Official vCard'
+          : 'Official Website Crawl';
+    } else if (waybackIntel.emails.includes(email)) {
+      sourceLabel = 'Wayback Archive';
+    } else if (rdapIntel.emails.includes(email)) {
+      sourceLabel = 'RDAP / WHOIS';
+    }
+
+    const localPart = email.split('@')[0] ?? '';
+    const deptHint = `${localPart} ${b2b?.role ?? ''}`;
+
+    return {
+      email,
+      b2b,
+      sig,
+      pairedPhones,
+      isOnSite,
+      isCited,
+      sourceLabel,
+      department: b2b?.department ?? classifyEmailDept(deptHint),
+    };
+  });
+
+  const entries: DomainExtractedEntry[] = await Promise.all(
+    rawEntries.map(async (item) => {
+      const verification = await verifySingleEmail({
+        email: item.email,
+        targetDomain: cleanDomain,
+        foundOnOfficialSite: item.isOnSite,
+        citedInWebSearch: item.isCited,
+        isInferredPattern: !item.isOnSite && !item.isCited,
+      });
+
+      return {
+        email: item.email,
+        name: item.b2b?.name ?? null,
+        role: item.b2b?.role ?? null,
+        department: item.department,
+        phones: item.pairedPhones,
+        directPhone: item.pairedPhones[0] ?? null,
+        emailSignature: item.sig?.signatureSnippet ?? null,
+        sourceUrl: item.b2b?.sourceUrl ?? item.sig?.pageUrl ?? null,
+        sourceLabel: item.sourceLabel,
+        verification,
+      };
+    })
+  );
+
+  entries.sort((a, b) => {
+    const phoneDiff = (b.phones.length > 0 ? 1 : 0) - (a.phones.length > 0 ? 1 : 0);
+    if (phoneDiff !== 0) return phoneDiff;
+    const scoreA = a.verification?.confidenceScore ?? 0;
+    const scoreB = b.verification?.confidenceScore ?? 0;
+    return scoreB - scoreA;
+  });
+
+  const patternObj = detectCorporateEmailPattern(allEmails, cleanDomain);
+  const domainPhones = dedupeValidPhones([
+    ...entries.flatMap((e) => e.phones),
+    ...crawl.sitePhones,
+    b2bIntel.companyPatch.phone,
+    ...rdapIntel.phones,
+    ...waybackIntel.phones,
+  ]).slice(0, 20);
+
+  const sourcesMap = new Map<string, GroundingSource>();
+  for (const p of crawl.crawledPages.slice(0, 6)) {
+    sourcesMap.set(p, { title: `${cleanDomain} (Official Page)`, url: p });
+  }
+  for (const s of b2bIntel.sources) {
+    sourcesMap.set(s.url, s);
+  }
+  for (const r of [
+    ...bingPhoneSearch.results.slice(0, 4),
+    ...bingDeptSearch.results.slice(0, 3),
+    ...ddgSearch.results.slice(0, 2),
+  ]) {
+    sourcesMap.set(r.url, { title: r.title, url: r.url });
+  }
+  if (rdapIntel.sourceUrl && (rdapIntel.emails.length > 0 || rdapIntel.phones.length > 0)) {
+    sourcesMap.set(rdapIntel.sourceUrl, {
+      title: `RDAP Registry (${cleanDomain})`,
+      url: rdapIntel.sourceUrl,
+    });
+  }
+  for (const arch of waybackIntel.archivedUrls) {
+    sourcesMap.set(arch, { title: 'Wayback Historical Archive', url: arch });
+  }
+
+  const providerLabelMap = {
+    apollo: 'Apollo.io',
+    hunter: 'Hunter.io',
+    prospeo: 'Prospeo.io',
+  } as const;
+
+  const toolsUsed = [
+    ...b2bIntel.activeProviders.map((p) => providerLabelMap[p]),
+    'Website & Sitemap Crawler',
+    'Signature & Phone Context Parser',
+    'DNS MX / SPF / DMARC + SMTP Probe',
+    ...(bingPhoneSearch.results.length || bingDeptSearch.results.length
+      ? ['Bing Phone & Email OSINT']
+      : []),
+    ...(ddgSearch.results.length ? ['DuckDuckGo OSINT'] : []),
+    ...(rdapIntel.emails.length || rdapIntel.phones.length ? ['RDAP / WHOIS Registry'] : []),
+    ...(waybackIntel.archivedUrls.length ? ['Wayback Machine Archive'] : []),
+    ...(crtSubdomains.length ? ['crt.sh Subdomain Discovery'] : []),
+  ];
+
+  return {
+    domain: cleanDomain,
+    companyName:
+      b2bIntel.companyPatch.companyName || rdapIntel.orgName || crawl.siteSummary || null,
+    corporateEmailPattern:
+      b2bIntel.companyPatch.corporateEmailPattern || patternObj?.patternDisplay || null,
+    domainPhones,
+    domainHealth: {
+      domain: domainHealth.domain,
+      hasMxRecords: domainHealth.hasMxRecords,
+      mailProvider: domainHealth.mailProvider,
+      hasSpf: domainHealth.hasSpf,
+      hasDmarc: domainHealth.hasDmarc,
+      mxHosts: domainHealth.mxRecords.map((m) => `${m.priority} ${m.exchange}`),
+    },
+    entries,
+    crawledPages: crawl.crawledPages,
+    subdomains: crtSubdomains,
+    sources: Array.from(sourcesMap.values()).slice(0, 20),
+    toolsUsed,
   };
 }

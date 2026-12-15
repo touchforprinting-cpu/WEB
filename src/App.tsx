@@ -40,7 +40,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { VerificationDetailModal } from './components/ContactDetailModal';
-import { DirectVerifierView } from './components/DirectVerifierView';
+import { DirectVerifierView, type VerifierMode } from './components/DirectVerifierView';
 import {
   OwnerControlCenter,
   type SiteSettingsConfig,
@@ -121,6 +121,7 @@ function readLocalDirectory(): SavedDirectoryEntry[] {
 export default function App() {
   const [lang, setLang] = useState<'ar' | 'en'>('ar');
   const [view, setView] = useState<AppView>('discover');
+  const [verifierTab, setVerifierTab] = useState<VerifierMode>('domain');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [isSmallScreen, setIsSmallScreen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
@@ -715,10 +716,21 @@ export default function App() {
               }}
             />
             <SidebarNavButton
-              active={view === 'verify'}
+              active={view === 'verify' && verifierTab === 'domain'}
+              icon={<Globe className="w-4 h-4 shrink-0" />}
+              label={lang === 'ar' ? 'إيميلات وأرقام بالدومين' : 'Domain Emails & Phones'}
+              onClick={() => {
+                setVerifierTab('domain');
+                setView('verify');
+                setMobileMenuOpen(false);
+              }}
+            />
+            <SidebarNavButton
+              active={view === 'verify' && verifierTab !== 'domain'}
               icon={<MailCheck className="w-4 h-4 shrink-0" />}
               label={lang === 'ar' ? 'مدقق الإيميلات الفوري' : 'Direct Email Verifier'}
               onClick={() => {
+                setVerifierTab('person');
                 setView('verify');
                 setMobileMenuOpen(false);
               }}
@@ -936,6 +948,8 @@ export default function App() {
               lang={lang}
               isMobile={isMobile}
               contained={isContainedPreview}
+              activeTab={verifierTab}
+              onTabChange={setVerifierTab}
             />
           )}
 
@@ -2198,9 +2212,10 @@ export default function App() {
           />
           <MobileTabButton
             active={view === 'verify'}
-            icon={<MailCheck className="w-4 h-4 shrink-0" />}
-            label={lang === 'ar' ? 'فحص' : 'Verify'}
+            icon={<Globe className="w-4 h-4 shrink-0" />}
+            label={lang === 'ar' ? 'دومين وفحص' : 'Domain'}
             onClick={() => {
+              setVerifierTab('domain');
               setView('verify');
               setMobileMenuOpen(false);
             }}

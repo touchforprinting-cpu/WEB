@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Globe,
   Loader2,
   Phone,
   SearchCheck,
@@ -12,30 +13,51 @@ import {
   Upload,
   UserSearch,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type {
+  DomainExtractedEntry,
+  DomainExtractResponse,
   EmailVerificationResult,
   GroundingSource,
   PersonFinderResponse,
 } from '../types/maritime';
-import { exportVerificationBatchCsv } from '../utils/csvExport';
+import { exportDomainExtractCsv, exportVerificationBatchCsv } from '../utils/csvExport';
 import { VerificationDetailModal } from './ContactDetailModal';
 import { VerificationStatus } from './VerificationBadge';
+
+export type VerifierMode = 'domain' | 'person' | 'bulk';
 
 interface DirectVerifierViewProps {
   lang: 'ar' | 'en';
   isMobile?: boolean;
   contained?: boolean;
+  activeTab?: VerifierMode;
+  onTabChange?: (next: VerifierMode) => void;
 }
-
-type VerifierMode = 'bulk' | 'person';
 
 export function DirectVerifierView({
   lang,
   isMobile = false,
   contained = false,
+  activeTab,
+  onTabChange,
 }: DirectVerifierViewProps) {
-  const [mode, setMode] = useState<VerifierMode>('person');
+  const [internalMode, setInternalMode] = useState<VerifierMode>('domain');
+  const mode = activeTab ?? internalMode;
+  const setMode = (next: VerifierMode) => {
+    setInternalMode(next);
+    onTabChange?.(next);
+  };
+
+  // Domain Extractor state
+  const [domainInput, setDomainInput] = useState('');
+  const [domainLoading, setDomainLoading] = useState(false);
+  const [domainError, setDomainError] = useState<string | null>(null);
+  const [domainResult, setDomainResult] = useState<DomainExtractResponse | null>(null);
+  const [domainFilterText, setDomainFilterText] = useState('');
+  const [pairedPhonesOnly, setPairedPhonesOnly] = useState(false);
+
+  // Bulk Verifier state
   const [rawEmails, setRawEmails] = useState('');
   const [targetDomain, setTargetDomain] = useState('');
   const [includeWebCheck, setIncludeWebCheck] = useState(true);
@@ -57,7 +79,9 @@ export function DirectVerifierView({
   const [selectedExtra, setSelectedExtra] = useState<{
     name?: string;
     phone?: string | null;
+    directPhone?: string | null;
     emailSignature?: string | null;
+    sourceUrl?: string | null;
   }>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -70,6 +94,77 @@ export function DirectVerifierView({
       // ignore clipboard error
     }
   };
+
+  const executeDomainExtract = async (rawDomain: string) => {
+    const clean = rawDomain.trim();
+    if (!clean) {
+      setDomainError(
+        lang === 'ar'
+          ? 'يرجى إدخال النطاق (Domain) مثل: oldendorff.com أو bahri.sa'
+          : 'Please enter a valid corporate domain (e.g. oldendorff.com).'
+      );
+      return;
+    }
+
+    setDomainInput(clean);
+    setDomainLoading(true);
+    setDomainError(null);
+    setDomainFilterText('');
+    setPairedPhonesOnly(false);
+
+    try {
+      const res = await fetch('/api/domain/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain: clean }),
+      });
+      const rawText = await res.text();
+      let data: { error?: string } & Partial<DomainExtractResponse> = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          lang === 'ar'
+            ? 'تعذر قراءة استجابة الخادم. يرجى المحاولة مجدداً.'
+            : 'Invalid server response. Please try again.'
+        );
+      }
+      if (!res.ok) {
+        throw new Error(data.error || 'Domain extraction failed');
+      }
+      setDomainResult(data as DomainExtractResponse);
+    } catch (err: unknown) {
+      setDomainError(err instanceof Error ? err.message : 'Domain extraction failed');
+    } finally {
+      setDomainLoading(false);
+    }
+  };
+
+  const handleDomainSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    executeDomainExtract(domainInput);
+  };
+
+  const filteredDomainEntries = useMemo(() => {
+    if (!domainResult) return [] as DomainExtractedEntry[];
+    const term = domainFilterText.trim().toLowerCase();
+    return domainResult.entries.filter((entry) => {
+      if (pairedPhonesOnly && entry.phones.length === 0) return false;
+      if (!term) return true;
+      return (
+        entry.email.toLowerCase().includes(term) ||
+        (entry.name ?? '').toLowerCase().includes(term) ||
+        (entry.role ?? '').toLowerCase().includes(term) ||
+        entry.department.toLowerCase().includes(term) ||
+        entry.phones.some((p) => p.toLowerCase().includes(term))
+      );
+    });
+  }, [domainResult, domainFilterText, pairedPhonesOnly]);
+
+  const pairedCount = useMemo(
+    () => (domainResult ? domainResult.entries.filter((e) => e.phones.length > 0).length : 0),
+    [domainResult]
+  );
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -212,17 +307,29 @@ export function DirectVerifierView({
           <div>
             <h2 className="text-lg sm:text-xl font-semibold text-slate-900">
               {lang === 'ar'
-                ? 'باحث ومدقق الإيميلات المهنية (أسلوب GetProspect و Seamless)'
-                : 'Corporate Email Finder & Deliverability Verifier'}
+                ? 'مستخرج الدومين وباحث الإيميلات والأرقام المباشرة'
+                : 'Domain Email & Phone Extractor · Email Verifier'}
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 mt-1 max-w-2xl leading-relaxed">
               {lang === 'ar'
-                ? 'ابحث عن بريد أي مدير أو مسؤول بالاسم والشركة مع كشف نمط الدومين والتوقيع والهاتف تلقائياً، أو افحص قوائم الإيميلات عبر MX وSMTP وCatch-All.'
-                : 'Find any executive email by Name + Company/Domain with automatic pattern detection and signature capture, or bulk-verify lists via DNS MX, SMTP, and Catch-All detection.'}
+                ? 'أدخل أي دومين شركة لاستخراج كل الإيميلات المنشورة وأرقام الهواتف المباشرة المرتبطة بكل إيميل مع الفحص التقني الكامل، أو ابحث بالاسم وافحص القوائم.'
+                : 'Enter any corporate domain to extract all discovered emails paired with their direct phone numbers, or search executives by name and bulk-verify lists.'}
             </p>
           </div>
 
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md max-w-full overflow-x-auto no-scrollbar shrink-0">
+            <button
+              type="button"
+              onClick={() => setMode('domain')}
+              className={`min-h-[38px] sm:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                mode === 'domain'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>{lang === 'ar' ? 'استخراج بالدومين' : 'Domain Extractor'}</span>
+            </button>
             <button
               type="button"
               onClick={() => setMode('person')}
@@ -233,7 +340,7 @@ export function DirectVerifierView({
               }`}
             >
               <UserSearch className="w-3.5 h-3.5" />
-              <span>{lang === 'ar' ? 'بحث بالاسم والشركة' : 'Person Email Finder'}</span>
+              <span>{lang === 'ar' ? 'بحث بالاسم والشركة' : 'Person Finder'}</span>
             </button>
             <button
               type="button"
@@ -245,12 +352,81 @@ export function DirectVerifierView({
               }`}
             >
               <SearchCheck className="w-3.5 h-3.5" />
-              <span>{lang === 'ar' ? 'فحص قائمة إيميلات' : 'Bulk Email Verifier'}</span>
+              <span>{lang === 'ar' ? 'فحص قائمة إيميلات' : 'Bulk Verifier'}</span>
             </button>
           </div>
         </div>
 
-        {mode === 'person' ? (
+        {mode === 'domain' && (
+          <form onSubmit={handleDomainSubmit} className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <span>
+                {lang === 'ar'
+                  ? 'أدخل دومين الموقع وسيمسح النظام الصفحات الرسمية، التوقيعات، ملفات PDF، وقواعد البيانات لاستخراج الإيميلات وأرقام التليفون المرتبطة بها.'
+                  : 'Enter any domain to crawl official pages, signatures, PDFs, RDAP, Wayback, and B2B indexes for emails and paired phone numbers.'}
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-slate-400">
+                  {lang === 'ar' ? 'أمثلة سريعة:' : 'Try:'}
+                </span>
+                {['oldendorff.com', 'bahri.sa', 'zodiac-maritime.com'].map((ex) => (
+                  <button
+                    key={ex}
+                    type="button"
+                    disabled={domainLoading}
+                    onClick={() => executeDomainExtract(ex)}
+                    className="px-2.5 py-1 text-xs font-mono text-cyan-900 bg-cyan-50 border border-cyan-200 hover:bg-cyan-100 rounded transition-colors"
+                    dir="ltr"
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className={`flex gap-3 ${isMobile ? 'flex-col' : 'flex-col sm:flex-row'}`}>
+              <div className="relative flex-1">
+                <Globe className="w-4 h-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={domainInput}
+                  onChange={(e) => setDomainInput(e.target.value)}
+                  dir="ltr"
+                  placeholder="e.g. oldendorff.com or https://www.bahri.sa"
+                  className="w-full h-11 ps-10 pe-4 py-2 text-sm font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-cyan-800/20 focus:border-cyan-800"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={domainLoading || !domainInput.trim()}
+                className="h-11 inline-flex items-center justify-center gap-2 px-6 py-2 text-sm font-semibold text-white bg-cyan-900 hover:bg-cyan-950 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+              >
+                {domainLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>{lang === 'ar' ? 'جاري المسح والاستخراج...' : 'Extracting...'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Globe className="w-4 h-4" />
+                    <span>
+                      {lang === 'ar' ? 'استخراج الإيميلات والأرقام' : 'Extract Emails & Phones'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {domainError && (
+              <div className="flex items-center gap-2 p-3 text-sm text-red-800 bg-red-50 border border-red-200 rounded-md">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>{domainError}</span>
+              </div>
+            )}
+          </form>
+        )}
+
+        {mode === 'person' && (
           <form onSubmit={handlePersonSearch} className="space-y-4">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <p className="text-xs text-slate-600">
@@ -324,7 +500,9 @@ export function DirectVerifierView({
               </div>
             )}
           </form>
-        ) : (
+        )}
+
+        {mode === 'bulk' && (
           <form onSubmit={handleVerify} className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -430,6 +608,432 @@ export function DirectVerifierView({
           </form>
         )}
       </div>
+
+      {/* Domain Extractor Results */}
+      {mode === 'domain' && domainResult && (
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-4 sm:px-6 py-4 border-b border-slate-200 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base sm:text-lg font-semibold text-slate-900" dir="ltr">
+                    {domainResult.domain}
+                  </h3>
+                  {domainResult.companyName && (
+                    <span className="text-xs text-slate-600">
+                      · {domainResult.companyName}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mt-1">
+                  <span className="font-semibold text-slate-800 tabular-nums">
+                    {domainResult.entries.length}{' '}
+                    {lang === 'ar' ? 'إيميل مستخرج' : 'emails found'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-semibold text-cyan-800 tabular-nums">
+                    {pairedCount}{' '}
+                    {lang === 'ar' ? 'مرتبط برقم هاتف مباشر' : 'paired with phone'}
+                  </span>
+                  {domainResult.corporateEmailPattern && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span dir="ltr">
+                        {lang === 'ar' ? 'النمط: ' : 'Pattern: '}
+                        <span className="font-mono text-slate-800">
+                          {domainResult.corporateEmailPattern}
+                        </span>
+                      </span>
+                    </>
+                  )}
+                  {domainResult.domainHealth?.hasMxRecords && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span dir="ltr">MX: {domainResult.domainHealth.mailProvider}</span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {domainResult.entries.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => exportDomainExtractCsv(domainResult)}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{lang === 'ar' ? 'تصدير CSV' : 'Export CSV'}</span>
+                </button>
+              )}
+            </div>
+
+            {domainResult.domainPhones.length > 0 && (
+              <div className="bg-slate-50 border border-slate-200 rounded-md px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-slate-700 inline-flex items-center gap-1.5 me-1">
+                  <Phone className="w-3.5 h-3.5 text-cyan-800" />
+                  <span>
+                    {lang === 'ar'
+                      ? `أرقام الهواتف المكتشفة للدومين (${domainResult.domainPhones.length}):`
+                      : `Domain Phone Numbers (${domainResult.domainPhones.length}):`}
+                  </span>
+                </span>
+                {domainResult.domainPhones.map((phone) => (
+                  <a
+                    key={phone}
+                    href={`tel:${phone.replace(/[^+\d]/g, '')}`}
+                    className="font-mono font-medium text-cyan-900 bg-white border border-slate-200 hover:border-cyan-700 px-2 py-0.5 rounded tabular-nums"
+                    dir="ltr"
+                  >
+                    {phone}
+                  </a>
+                ))}
+              </div>
+            )}
+
+            {domainResult.entries.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPairedPhonesOnly(false)}
+                    className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+                      !pairedPhonesOnly
+                        ? 'bg-cyan-900 text-white border-cyan-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {lang === 'ar'
+                      ? `الكل (${domainResult.entries.length})`
+                      : `All (${domainResult.entries.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPairedPhonesOnly(true)}
+                    className={`min-h-[32px] px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+                      pairedPhonesOnly
+                        ? 'bg-cyan-900 text-white border-cyan-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {lang === 'ar'
+                      ? `برقم هاتف مرتبط (${pairedCount})`
+                      : `With Paired Phone (${pairedCount})`}
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  value={domainFilterText}
+                  onChange={(e) => setDomainFilterText(e.target.value)}
+                  placeholder={
+                    lang === 'ar'
+                      ? 'تصفية بالإيميل أو الرقم أو الاسم...'
+                      : 'Filter by email, phone, or name...'
+                  }
+                  className="w-full sm:w-64 min-h-[34px] px-3 py-1 text-xs bg-white border border-slate-200 rounded text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-cyan-800"
+                />
+              </div>
+            )}
+          </div>
+
+          {filteredDomainEntries.length === 0 ? (
+            <div className="p-6 text-sm text-slate-600 text-center">
+              {domainResult.entries.length === 0
+                ? lang === 'ar'
+                  ? 'لم يتم العثور على إيميلات عامة منشورة لهذا النطاق، لكن يمكنك فحص الصيغ عبر البحث بالاسم والشركة.'
+                  : 'No public emails found for this domain. Try Person Finder to test executive email patterns.'
+                : lang === 'ar'
+                  ? 'لا توجد نتائج مطابقة للتصفية الحالية.'
+                  : 'No entries match the current filter.'}
+            </div>
+          ) : (
+            <>
+              {/* Mobile Cards */}
+              <div className={isMobile ? 'divide-y divide-slate-200' : 'md:hidden divide-y divide-slate-200'}>
+                {filteredDomainEntries.map((entry) => {
+                  const mainFallbackPhone = domainResult.domainPhones[0] ?? null;
+                  return (
+                    <div key={entry.email} className="p-4 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div
+                            className="font-mono text-xs font-semibold text-slate-900 break-all"
+                            dir="ltr"
+                          >
+                            {entry.email}
+                          </div>
+                          {(entry.name || entry.role) && (
+                            <div className="text-xs text-slate-600 mt-0.5">
+                              {[entry.name, entry.role].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyEmail(entry.email)}
+                          className="shrink-0 min-h-[32px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 rounded"
+                        >
+                          {copiedEmail === entry.email ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="text-xs space-y-1">
+                        {entry.phones.length > 0 ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Phone className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            {entry.phones.map((ph) => (
+                              <a
+                                key={ph}
+                                href={`tel:${ph.replace(/[^+\d]/g, '')}`}
+                                className="font-mono font-semibold text-emerald-900 hover:underline tabular-nums"
+                                dir="ltr"
+                              >
+                                {ph}
+                              </a>
+                            ))}
+                            <span className="text-[11px] text-emerald-700">
+                              ({lang === 'ar' ? 'مرتبط بالإيميل' : 'Paired'})
+                            </span>
+                          </div>
+                        ) : mainFallbackPhone ? (
+                          <div className="flex items-center gap-2 text-slate-500">
+                            <Phone className="w-3.5 h-3.5 shrink-0" />
+                            <a
+                              href={`tel:${mainFallbackPhone.replace(/[^+\d]/g, '')}`}
+                              className="font-mono hover:underline tabular-nums"
+                              dir="ltr"
+                            >
+                              {mainFallbackPhone}
+                            </a>
+                            <span className="text-[11px]">
+                              ({lang === 'ar' ? 'الخط العام' : 'Main Line'})
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">
+                            {lang === 'ar' ? 'لا يوجد رقم هاتف مقترن' : 'No paired phone'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        {entry.verification && (
+                          <VerificationStatus
+                            verdict={entry.verification.verdict}
+                            confidenceScore={entry.verification.confidenceScore}
+                            hasEmail
+                            lang={lang}
+                          />
+                        )}
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="text-slate-500">{entry.sourceLabel}</span>
+                          {entry.verification && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedExtra({
+                                  name: entry.name ?? undefined,
+                                  phone: entry.phones[0] ?? domainResult.domainPhones[0] ?? null,
+                                  directPhone: entry.directPhone ?? entry.phones[0] ?? null,
+                                  emailSignature: entry.emailSignature,
+                                  sourceUrl: entry.sourceUrl,
+                                });
+                                setSelectedVerification(entry.verification);
+                              }}
+                              className="text-cyan-800 hover:underline font-medium"
+                            >
+                              {lang === 'ar' ? 'التفاصيل' : 'Inspect'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table */}
+              <div className={isMobile ? 'hidden' : 'hidden md:block overflow-x-auto'}>
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                      <th className="py-3 px-4 text-start">
+                        {lang === 'ar' ? 'البريد الإلكتروني والاسم' : 'Email & Contact'}
+                      </th>
+                      <th className="py-3 px-4 text-start">
+                        {lang === 'ar' ? 'أرقام الهاتف المرتبطة' : 'Associated Phones'}
+                      </th>
+                      <th className="py-3 px-4 text-start">
+                        {lang === 'ar' ? 'المصدر' : 'Source'}
+                      </th>
+                      <th className="py-3 px-4 text-start">
+                        {lang === 'ar' ? 'التحقق' : 'Verification'}
+                      </th>
+                      <th className="py-3 px-4 text-end">
+                        {lang === 'ar' ? 'التفاصيل' : 'Details'}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredDomainEntries.map((entry) => {
+                      const mainFallbackPhone = domainResult.domainPhones[0] ?? null;
+                      return (
+                        <tr key={entry.email} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className="font-mono text-xs font-semibold text-slate-900 break-all"
+                                dir="ltr"
+                              >
+                                {entry.email}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyEmail(entry.email)}
+                                className="text-slate-400 hover:text-slate-700 transition-colors"
+                                title={lang === 'ar' ? 'نسخ الإيميل' : 'Copy email'}
+                              >
+                                {copiedEmail === entry.email ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                            {(entry.name || entry.role) && (
+                              <div className="text-xs text-slate-500 mt-0.5">
+                                {[entry.name, entry.role].filter(Boolean).join(' · ')}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-xs">
+                            {entry.phones.length > 0 ? (
+                              <div className="space-y-1">
+                                {entry.phones.map((ph) => (
+                                  <div key={ph} className="flex items-center gap-1.5">
+                                    <Phone className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                                    <a
+                                      href={`tel:${ph.replace(/[^+\d]/g, '')}`}
+                                      className="font-mono font-semibold text-emerald-900 hover:underline tabular-nums"
+                                      dir="ltr"
+                                    >
+                                      {ph}
+                                    </a>
+                                  </div>
+                                ))}
+                                <div className="text-[11px] text-emerald-700">
+                                  {lang === 'ar' ? 'مرتبط مباشرة بالإيميل' : 'Paired with email'}
+                                </div>
+                              </div>
+                            ) : mainFallbackPhone ? (
+                              <div className="flex items-center gap-1.5 text-slate-500">
+                                <Phone className="w-3.5 h-3.5 shrink-0" />
+                                <a
+                                  href={`tel:${mainFallbackPhone.replace(/[^+\d]/g, '')}`}
+                                  className="font-mono hover:underline tabular-nums"
+                                  dir="ltr"
+                                >
+                                  {mainFallbackPhone}
+                                </a>
+                                <span className="text-[11px]">
+                                  ({lang === 'ar' ? 'الخط العام' : 'Main'})
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-600">
+                            <div className="flex items-center gap-1.5">
+                              <span>{entry.sourceLabel}</span>
+                              {entry.sourceUrl && (
+                                <a
+                                  href={entry.sourceUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-cyan-800 hover:text-cyan-950"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            {entry.verification && (
+                              <VerificationStatus
+                                verdict={entry.verification.verdict}
+                                confidenceScore={entry.verification.confidenceScore}
+                                hasEmail
+                                lang={lang}
+                              />
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-end">
+                            {entry.verification && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedExtra({
+                                    name: entry.name ?? undefined,
+                                    phone: entry.phones[0] ?? domainResult.domainPhones[0] ?? null,
+                                    directPhone: entry.directPhone ?? entry.phones[0] ?? null,
+                                    emailSignature: entry.emailSignature,
+                                    sourceUrl: entry.sourceUrl,
+                                  });
+                                  setSelectedVerification(entry.verification);
+                                }}
+                                className="text-xs font-medium text-cyan-800 hover:text-cyan-950 underline underline-offset-4 whitespace-nowrap"
+                              >
+                                {entry.emailSignature
+                                  ? lang === 'ar'
+                                    ? 'التوقيع والتقرير'
+                                    : 'Signature & MX'
+                                  : lang === 'ar'
+                                    ? 'تقرير السيرفر'
+                                    : 'Inspect'}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          {(domainResult.sources.length > 0 || domainResult.toolsUsed.length > 0) && (
+            <div className="px-4 sm:px-6 py-4 border-t border-slate-200 bg-slate-50 space-y-2 text-xs">
+              {domainResult.toolsUsed.length > 0 && (
+                <div className="text-slate-500" dir="ltr">
+                  <span className="font-semibold text-slate-700 me-1.5">Tools:</span>
+                  {domainResult.toolsUsed.join(' · ')}
+                </div>
+              )}
+              {domainResult.sources.length > 0 && (
+                <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                  {domainResult.sources.slice(0, 8).map((s) => (
+                    <a
+                      key={s.url}
+                      href={s.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-cyan-800 hover:underline truncate max-w-xs"
+                    >
+                      {s.title}
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Person Finder Results */}
       {mode === 'person' && personResult && (
@@ -811,7 +1415,9 @@ export function DirectVerifierView({
         verification={selectedVerification}
         contactName={selectedExtra.name}
         phone={selectedExtra.phone}
+        directPhone={selectedExtra.directPhone}
         emailSignature={selectedExtra.emailSignature}
+        sourceUrl={selectedExtra.sourceUrl}
         lang={lang}
         isMobile={isMobile}
         contained={contained}

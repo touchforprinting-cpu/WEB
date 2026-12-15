@@ -165,3 +165,36 @@ export interface PersonFinderResponse {
   linkedinProfileUrl: string | null;
   webSources: GroundingSource[];
 }
+
+export interface DomainExtractedEntry {
+  email: string;
+  name?: string | null;
+  role?: string | null;
+  department: MaritimeDepartment;
+  phones: string[];
+  directPhone?: string | null;
+  emailSignature?: string | null;
+  sourceUrl?: string | null;
+  sourceLabel: string;
+  verification: EmailVerificationResult | null;
+}
+
+export interface DomainExtractResponse {
+  domain: string;
+  companyName?: string | null;
+  corporateEmailPattern?: string | null;
+  domainPhones: string[];
+  domainHealth?: {
+    domain: string;
+    hasMxRecords: boolean;
+    mailProvider: string;
+    hasSpf: boolean;
+    hasDmarc: boolean;
+    mxHosts: string[];
+  } | null;
+  entries: DomainExtractedEntry[];
+  crawledPages: string[];
+  subdomains: string[];
+  sources: GroundingSource[];
+  toolsUsed: string[];
+}
