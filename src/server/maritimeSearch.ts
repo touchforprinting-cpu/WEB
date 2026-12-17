@@ -546,12 +546,63 @@ async function fetchVesselFinderIntel(query: string): Promise<{
   }
 }
 
+interface MagicPortCompanyContact {
+  name: string;
+  role: string;
+  department: MaritimeDepartment;
+  email: string;
+  sourceUrl: string;
+  sourceNote: string;
+}
+
+interface MagicPortCompanyIntelResult {
+  summary: string;
+  companyPatch: {
+    companyName?: string | null;
+    companyImo?: string | null;
+    officialWebsite?: string | null;
+    headquarters?: string | null;
+    country?: string | null;
+    fleetSummary?: string | null;
+    maritimeSector?: string | null;
+    sanctionsScreening?: string | null;
+    overviewEn?: string | null;
+  };
+  contacts: MagicPortCompanyContact[];
+  source: GroundingSource | null;
+}
+
+function scoreMagicPortCompanySlug(url: string, queryTerm: string): number {
+  const slug = url.split('/').pop()?.toLowerCase() ?? '';
+  const queryTokens = normalizeAscii(queryTerm)
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 1 && !GENERIC_COMPANY_TOKENS.has(t));
+
+  let score = 0;
+  for (const token of queryTokens) {
+    if (slug === token) score += 20;
+    else if (slug.startsWith(`${token}-`) || slug.includes(`-${token}-`)) score += 10;
+    else if (token.length >= 2 && slug.includes(token)) score += 6;
+  }
+  if (/(^|-)(ship-management|carriers|maritime|management|tankers|bulk)(-|$)/i.test(slug)) {
+    score += 2;
+  }
+  if (/(development|holding|investment)/i.test(slug)) {
+    score -= 2;
+  }
+  score -= slug.length * 0.02;
+  return score;
+}
+
 async function fetchMagicPortVesselIntel(
   query: string,
   imoHint?: string | null
 ): Promise<{
   summary: string;
   vesselFacts: Partial<VesselDetails>;
+  ownerManagerLinks: string[];
+  emails: string[];
   source: GroundingSource | null;
 }> {
   const vesselFacts: Partial<VesselDetails> = {};
@@ -559,13 +610,15 @@ async function fetchMagicPortVesselIntel(
     const searchTerm = (imoHint || normalizeAscii(query).replace(/^imo\s*/i, '')).trim();
     const searchUrl = `https://magicport.ai/vessels?search=${encodeURIComponent(searchTerm)}`;
     const searchRes = await fetch(searchUrl, {
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(4500),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       },
     });
-    if (!searchRes.ok) return { summary: '', vesselFacts, source: null };
+    if (!searchRes.ok) {
+      return { summary: '', vesselFacts, ownerManagerLinks: [], emails: [], source: null };
+    }
     const searchHtml = await searchRes.text();
     const linkMatches = [
       ...searchHtml.matchAll(/href="(https:\/\/magicport\.ai\/vessels\/[^"]+)"/gi),
@@ -574,16 +627,20 @@ async function fetchMagicPortVesselIntel(
       .filter((u) => u.includes('mmsi-') || u.includes('imo-'));
 
     const magicPortUrl = linkMatches[0];
-    if (!magicPortUrl) return { summary: '', vesselFacts, source: null };
+    if (!magicPortUrl) {
+      return { summary: '', vesselFacts, ownerManagerLinks: [], emails: [], source: null };
+    }
 
     const res = await fetch(magicPortUrl, {
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(4500),
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       },
     });
-    if (!res.ok) return { summary: '', vesselFacts, source: null };
+    if (!res.ok) {
+      return { summary: '', vesselFacts, ownerManagerLinks: [], emails: [], source: null };
+    }
     const html = await res.text();
     const cleanBody = decodeHtmlEntities(
       html
@@ -591,6 +648,18 @@ async function fetchMagicPortVesselIntel(
         .replace(/<style[\s\S]*?<\/style>/gi, ' ')
         .replace(/<[^>]+>/g, ' ')
         .replace(/\s+/g, ' ')
+    );
+
+    const ownerManagerLinks = Array.from(
+      new Set(
+        [...html.matchAll(/href="(https:\/\/magicport\.ai\/owners-managers\/[^"?#]+)"/gi)].map(
+          (m) => m[1]
+        )
+      )
+    );
+
+    const emails = extractEmailsFromHtml(html).filter(
+      (e) => !/@magicport\.ai$/i.test(e) && !/example\.com/i.test(e)
     );
 
     const ownerMatch = cleanBody.match(
@@ -605,6 +674,15 @@ async function fetchMagicPortVesselIntel(
     const imoMatch = cleanBody.match(/\bIMO\s*([0-9]{7})\b/i);
     const mmsiMatch = cleanBody.match(/\bMMSI\s*([0-9]{9})\b/i);
     const callSignMatch = cleanBody.match(/call sign\s+([A-Z0-9]{3,10})\b/i);
+    const flagMatch =
+      cleanBody.match(/sailing under the flag of\s+([A-Z][A-Za-z\s-]{2,35}?)(?:\.|,|\s+and|\s+is|\s+with)/i) ||
+      cleanBody.match(/\bFlag\s+([A-Z][A-Za-z\s-]{2,35}?)(?:\s+Vessel Type|\s+IMO|\s+MMSI|\.|,)/i);
+    const typeMatch =
+      cleanBody.match(/classified as a[n]?\s+([a-zA-Z0-9\s/-]{3,40}?)(?:\.|,|\s+built|\s+with|\s+under|\s+sailing)/i) ||
+      cleanBody.match(/\bShip Type\s+([A-Za-z0-9\s/-]{3,40}?)(?:\s+IMO|\s+Flag|\.|,)/i);
+    const builtMatch =
+      cleanBody.match(/built in\s+(\d{4})\b/i) ||
+      cleanBody.match(/\bYear of Build\s+(\d{4})\b/i);
     const gtMatch = cleanBody.match(/Gross Tonnage\s+([0-9,]+)/i);
     const dwtMatch = cleanBody.match(/Deadweight\s+([0-9,]+\s*t)/i);
     const loaMatch = cleanBody.match(/Length overall \(LOA\)\s+([0-9.]+\s*m)/i);
@@ -634,6 +712,9 @@ async function fetchMagicPortVesselIntel(
     if (imoMatch?.[1]) vesselFacts.imoNumber = imoMatch[1];
     if (mmsiMatch?.[1]) vesselFacts.mmsi = mmsiMatch[1];
     if (callSignMatch?.[1]) vesselFacts.callSign = callSignMatch[1];
+    if (flagMatch?.[1]) vesselFacts.flag = flagMatch[1].trim();
+    if (typeMatch?.[1]) vesselFacts.vesselType = typeMatch[1].trim();
+    if (builtMatch?.[1]) vesselFacts.buildYear = builtMatch[1];
     if (gtMatch?.[1]) vesselFacts.grossTonnage = gtMatch[1];
     if (dwtMatch?.[1]) vesselFacts.dwt = dwtMatch[1];
     if (loaMatch?.[1] && beamMatch?.[1]) {
@@ -650,6 +731,8 @@ async function fetchMagicPortVesselIntel(
       ownerMatch ? `Registered Owner: ${ownerMatch[1].trim()}` : '',
       commMatch ? `Commercial Manager / Operator: ${commMatch[1].trim()}` : '',
       ismMatch ? `ISM / Technical Manager: ${ismMatch[1].trim()}` : '',
+      vesselFacts.flag ? `Flag: ${vesselFacts.flag}` : '',
+      vesselFacts.vesselType ? `Vessel Type: ${vesselFacts.vesselType}` : '',
       sanctionsStatus ? `Sanctions Screening: ${sanctionsStatus}` : '',
       portCallHistory.length ? `Recent Port Calls (12m): ${portCallHistory.join('; ')}` : '',
     ].filter(Boolean);
@@ -659,13 +742,333 @@ async function fetchMagicPortVesselIntel(
         ? `[MagicPort Vessel Ownership & Sanctions Registry: ${magicPortUrl}]\n${summaryLines.join('\n')}`
         : '',
       vesselFacts,
+      ownerManagerLinks,
+      emails,
       source: {
         title: `MagicPort Registry (${vesselFacts.vesselName || 'Vessel Ownership & Sanctions'})`,
         url: magicPortUrl,
       },
     };
   } catch {
-    return { summary: '', vesselFacts, source: null };
+    return { summary: '', vesselFacts, ownerManagerLinks: [], emails: [], source: null };
+  }
+}
+
+async function fetchMagicPortCompanyIntel(
+  queryOrName: string,
+  directUrl?: string | null
+): Promise<MagicPortCompanyIntelResult> {
+  const empty: MagicPortCompanyIntelResult = {
+    summary: '',
+    companyPatch: {},
+    contacts: [],
+    source: null,
+  };
+  try {
+    let targetCompanyUrl =
+      directUrl && /^https:\/\/magicport\.ai\/owners-managers\/[^/]+\/[^/]+/i.test(directUrl)
+        ? directUrl
+        : null;
+
+    if (!targetCompanyUrl) {
+      const normalizedQuery = normalizeAscii(queryOrName)
+        .replace(/\./g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const cleanedQuery = cleanCompanyLegalName(queryOrName)
+        .replace(/\./g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      const searchCandidates = Array.from(
+        new Set([normalizedQuery, cleanedQuery].filter((t) => t.length >= 2))
+      );
+
+      for (const term of searchCandidates) {
+        const searchUrl = `https://magicport.ai/owners-managers?search=${encodeURIComponent(term)}`;
+        const searchRes = await fetch(searchUrl, {
+          signal: AbortSignal.timeout(4500),
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          },
+        });
+        if (!searchRes.ok) continue;
+        const searchHtml = await searchRes.text();
+        const foundLinks = Array.from(
+          new Set(
+            [
+              ...searchHtml.matchAll(
+                /href="(https:\/\/magicport\.ai\/owners-managers\/[a-z0-9-]+\/[a-z0-9-]+)"/gi
+              ),
+            ].map((m) => m[1])
+          )
+        );
+        if (foundLinks.length > 0) {
+          foundLinks.sort(
+            (a, b) => scoreMagicPortCompanySlug(b, queryOrName) - scoreMagicPortCompanySlug(a, queryOrName)
+          );
+          targetCompanyUrl = foundLinks[0];
+          break;
+        }
+      }
+    }
+
+    if (!targetCompanyUrl) return empty;
+
+    const res = await fetch(targetCompanyUrl, {
+      signal: AbortSignal.timeout(4500),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+    if (!res.ok) return empty;
+    const html = await res.text();
+
+    // Parse JSON-LD @graph Organization schema embedded on MagicPort owners-managers pages
+    let orgNode: Record<string, unknown> | null = null;
+    const jsonLdMatches = [
+      ...html.matchAll(/<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi),
+    ];
+    for (const match of jsonLdMatches) {
+      try {
+        const rawJson = JSON.parse(match[1].trim()) as Record<string, unknown>;
+        const graph = Array.isArray(rawJson['@graph'])
+          ? (rawJson['@graph'] as Array<Record<string, unknown>>)
+          : [rawJson];
+        const foundOrg = graph.find((node) => {
+          const t = node['@type'];
+          return t === 'Organization' || (Array.isArray(t) && t.includes('Organization'));
+        });
+        if (foundOrg) {
+          orgNode = foundOrg;
+          break;
+        }
+      } catch {
+        // Ignore malformed JSON-LD blocks
+      }
+    }
+
+    const companyName =
+      typeof orgNode?.name === 'string' ? decodeHtmlEntities(orgNode.name).trim() : null;
+    const companyImo =
+      orgNode?.identifier !== undefined && orgNode?.identifier !== null
+        ? String(orgNode.identifier).trim()
+        : null;
+
+    const addrObj =
+      orgNode?.address && typeof orgNode.address === 'object'
+        ? (orgNode.address as Record<string, unknown>)
+        : null;
+    const headquarters =
+      typeof addrObj?.streetAddress === 'string'
+        ? decodeHtmlEntities(addrObj.streetAddress).trim().replace(/\.$/, '')
+        : null;
+    const country =
+      typeof addrObj?.addressCountry === 'string'
+        ? decodeHtmlEntities(addrObj.addressCountry).trim()
+        : null;
+
+    let officialWebsite: string | null = null;
+    const rawSameAs = orgNode?.sameAs;
+    const sameAsList = Array.isArray(rawSameAs)
+      ? rawSameAs.filter((v): v is string => typeof v === 'string')
+      : typeof rawSameAs === 'string'
+        ? [rawSameAs]
+        : [];
+    for (const candidate of sameAsList) {
+      const normalizedUrl = /^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`;
+      if (isCorporateCandidateUrl(normalizedUrl)) {
+        officialWebsite = normalizedUrl;
+        break;
+      }
+    }
+
+    const vesselCountNum =
+      typeof orgNode?.numberOfVehicles === 'number'
+        ? orgNode.numberOfVehicles
+        : typeof orgNode?.numberOfVehicles === 'string' && /^\d+$/.test(orgNode.numberOfVehicles)
+          ? Number(orgNode.numberOfVehicles)
+          : null;
+
+    const contacts: MagicPortCompanyContact[] = [];
+    const seenEmails = new Set<string>();
+    const rawEmailList = Array.isArray(orgNode?.email)
+      ? orgNode.email.filter((e): e is string => typeof e === 'string')
+      : typeof orgNode?.email === 'string'
+        ? [orgNode.email]
+        : [];
+
+    for (const rawEntry of rawEmailList) {
+      const m = decodeHtmlEntities(rawEntry).match(
+        /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:\s*\(([^)]+)\))?/
+      );
+      if (!m) continue;
+      const email = m[1].trim().toLowerCase();
+      if (/@magicport\.ai$/i.test(email) || seenEmails.has(email)) continue;
+      seenEmails.add(email);
+
+      const details = m[2]?.trim();
+      if (details) {
+        const parts = details.split(',').map((p) => p.trim()).filter(Boolean);
+        const personName = parts[0] || `${email.split('@')[0]}@`;
+        const personRole = parts.slice(1).join(', ') || 'Maritime Operations / Management';
+        contacts.push({
+          name: personName,
+          role: personRole,
+          department: classifyEmailDept(`${personRole} ${email.split('@')[0]}`),
+          email,
+          sourceUrl: targetCompanyUrl,
+          sourceNote: `Published on MagicPort Company Registry (${companyName || 'Owners & Managers'})`,
+        });
+      } else {
+        const local = email.split('@')[0];
+        contacts.push({
+          name: `${local}@`,
+          role: `MagicPort Listed Maritime Desk (${local})`,
+          department: classifyEmailDept(local),
+          email,
+          sourceUrl: targetCompanyUrl,
+          sourceNote: `Published on MagicPort Company Registry (${companyName || 'Owners & Managers'})`,
+        });
+      }
+    }
+
+    const htmlEmails = extractEmailsFromHtml(html);
+    for (const he of htmlEmails) {
+      const lower = he.toLowerCase();
+      if (/@magicport\.ai$/i.test(lower) || /example\.com/i.test(lower) || seenEmails.has(lower)) {
+        continue;
+      }
+      seenEmails.add(lower);
+      const local = lower.split('@')[0];
+      contacts.push({
+        name: `${local}@`,
+        role: `MagicPort Listed Maritime Desk (${local})`,
+        department: classifyEmailDept(local),
+        email: lower,
+        sourceUrl: targetCompanyUrl,
+        sourceNote: `Published on MagicPort Company Registry (${companyName || 'Owners & Managers'})`,
+      });
+    }
+
+    const cleanBody = decodeHtmlEntities(
+      html
+        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+    );
+
+    const dwtMatch =
+      cleanBody.match(/combined deadweight tonnage(?:\s*\(DWT\))? of\s+([0-9,]+)\s*(?:DWT|metric tons|t)/i) ||
+      cleanBody.match(/([0-9,]{4,})\s*DWT\b/i);
+    const bodyVesselCountMatch =
+      cleanBody.match(/(?:manages|operates|fleet of)\s+(?:a fleet of\s+)?([0-9,]+)\s+vessels?/i);
+    const vesselCountStr = vesselCountNum
+      ? `${vesselCountNum} vessels`
+      : bodyVesselCountMatch?.[1]
+        ? `${bodyVesselCountMatch[1]} vessels`
+        : null;
+
+    const compRawMatch = cleanBody.match(
+      /((?:Bulk Carrier|Container Ship|Crude Oil Tanker|Chemical\/Oil Products Tanker|Oil Products Tanker|General Cargo|LNG Tanker|LPG Tanker|Ro-Ro|Offshore|Tug)(?:\s+[A-Za-z0-9/&-]+){0,3}\s+\d+(?:\.\d+)?%(?:\s*,?\s*(?:Bulk Carrier|Container Ship|Crude Oil Tanker|Chemical\/Oil Products Tanker|Oil Products Tanker|General Cargo|LNG Tanker|LPG Tanker|Ro-Ro|Offshore|Tug|Other)(?:\s+[A-Za-z0-9/&-]+){0,3}\s+\d+(?:\.\d+)?%)*)/i
+    );
+    const portsCountMatch = cleanBody.match(/Active in\s+([0-9,]+)\s+ports/i);
+    const topPortsMatch = cleanBody.match(
+      /(?:top visited ports|most visited ports|frequently visits)[^.]{0,30}(?:include|:)\s*([^.]{5,220})/i
+    );
+    const sanctionsMatch = cleanBody.match(
+      /Based on MagicPort's screening against 300\+ international sanctions watchlists,[^.]{10,240}\./i
+    );
+
+    const rolesDetected: string[] = [];
+    if (/\bISM Manager\b/i.test(cleanBody)) rolesDetected.push('ISM Manager');
+    if (/\bRegistered Owner\b/i.test(cleanBody)) rolesDetected.push('Registered Owner');
+    if (/\bCommercial Manager\b/i.test(cleanBody)) rolesDetected.push('Commercial Manager');
+
+    const fleetCompClean = compRawMatch?.[1]
+      ? compRawMatch[1].replace(/\s+/g, ' ').trim().slice(0, 100)
+      : null;
+    const fleetParts = [vesselCountStr, dwtMatch?.[1] ? `${dwtMatch[1]} DWT` : null, fleetCompClean].filter(
+      (v): v is string => Boolean(v)
+    );
+    const fleetSummary = fleetParts.length > 0 ? fleetParts.join(' · ') : null;
+
+    let maritimeSector: string | null = null;
+    if (fleetCompClean) {
+      const topType = fleetCompClean.match(
+        /(Bulk Carrier|Container Ship|Crude Oil Tanker|Chemical\/Oil Products Tanker|Oil Products Tanker|General Cargo|LNG Tanker|LPG Tanker|Ro-Ro|Offshore)/i
+      )?.[1];
+      if (topType) maritimeSector = `${topType} Operations & Fleet Management`;
+    }
+
+    let sanctionsScreening: string | null = null;
+    if (sanctionsMatch?.[0]) {
+      const sText = sanctionsMatch[0];
+      const isNotSanctioned = /\bnot sanctioned\b/i.test(sText);
+      const isActivelySanctioned = !isNotSanctioned && /\b(?:is|currently)\s+sanctioned\b/i.test(sText);
+      const isElevatedRisk = /\belevated risk\b|\bhigh risk\b/i.test(sText);
+      if (isActivelySanctioned) {
+        sanctionsScreening = `ALERT (MagicPort): ${sText}`;
+      } else if (isElevatedRisk) {
+        sanctionsScreening = 'Not Sanctioned (MagicPort: Elevated Risk)';
+      } else {
+        sanctionsScreening = 'Clear on MagicPort 300+ Global Watchlists';
+      }
+    }
+
+    const overviewSentences = [
+      companyName
+        ? `${companyName}${rolesDetected.length ? ` (${rolesDetected.join(', ')})` : ''}${
+            country ? ` based in ${country}` : ''
+          }`
+        : null,
+      fleetSummary ? `operates ${fleetSummary}` : null,
+      portsCountMatch?.[1] ? `with fleet activity across ${portsCountMatch[1]} global ports` : null,
+    ].filter(Boolean);
+    const overviewEn =
+      overviewSentences.length > 0 ? `${overviewSentences.join(' ')}.` : null;
+
+    const summaryLines = [
+      companyName ? `Official Legal Name: ${companyName}` : '',
+      companyImo ? `Company IMO: ${companyImo}` : '',
+      officialWebsite ? `Official Website (MagicPort): ${officialWebsite}` : '',
+      headquarters || country ? `Headquarters: ${[headquarters, country].filter(Boolean).join(', ')}` : '',
+      rolesDetected.length ? `Maritime Roles: ${rolesDetected.join(', ')}` : '',
+      fleetSummary ? `Fleet Summary: ${fleetSummary}` : '',
+      portsCountMatch?.[1] ? `Active Ports: ${portsCountMatch[1]} ports` : '',
+      topPortsMatch?.[1] ? `Top Visited Ports: ${topPortsMatch[1].trim()}` : '',
+      sanctionsMatch?.[0] ? `Sanctions Screening: ${sanctionsMatch[0]}` : '',
+      contacts.length
+        ? `Published Contacts: ${contacts.map((c) => `${c.email} (${c.name} - ${c.role})`).join('; ')}`
+        : '',
+    ].filter(Boolean);
+
+    return {
+      summary: summaryLines.length
+        ? `[MagicPort Company & Fleet Registry: ${targetCompanyUrl}]\n${summaryLines.join('\n')}`
+        : '',
+      companyPatch: {
+        companyName,
+        companyImo,
+        officialWebsite,
+        headquarters,
+        country,
+        fleetSummary,
+        maritimeSector,
+        sanctionsScreening,
+        overviewEn,
+      },
+      contacts,
+      source: {
+        title: `MagicPort Company Registry (${companyName || queryOrName})`,
+        url: targetCompanyUrl,
+      },
+    };
+  } catch {
+    return empty;
   }
 }
 
@@ -1133,6 +1536,7 @@ Tasks:
     secondaryResults,
     vfIntel,
     magicPortIntel,
+    magicPortCompanyPrimary,
     mstIntel,
     wikiIntelRaw,
     gleifIntel,
@@ -1154,9 +1558,19 @@ Tasks:
       ? Promise.resolve({
           summary: '',
           vesselFacts: {} as Partial<VesselDetails>,
+          ownerManagerLinks: [] as string[],
+          emails: [] as string[],
           source: null as GroundingSource | null,
         })
       : fetchMagicPortVesselIntel(query),
+    params.queryType === 'vessel'
+      ? Promise.resolve<MagicPortCompanyIntelResult>({
+          summary: '',
+          companyPatch: {},
+          contacts: [],
+          source: null,
+        })
+      : fetchMagicPortCompanyIntel(query),
     params.queryType === 'company'
       ? Promise.resolve({
           summary: '',
@@ -1202,7 +1616,13 @@ Tasks:
       : wikiIntelRaw;
 
   activeEngines.push(geminiResult.engineLabel);
-  if (bingPrimary.results.length > 0 || vfIntel.summary || magicPortIntel.summary || mstIntel.summary) {
+  if (
+    bingPrimary.results.length > 0 ||
+    vfIntel.summary ||
+    magicPortIntel.summary ||
+    magicPortCompanyPrimary.summary ||
+    mstIntel.summary
+  ) {
     activeEngines.push('Live AIS & Maritime Registries');
   }
   for (const sec of secondaryResults) {
@@ -1260,21 +1680,44 @@ Tasks:
     portCallHistory: magicPortIntel.vesselFacts.portCallHistory,
   };
 
-  // Multi-Tier Corporate Hierarchy: resolve GLEIF LEI + UK Companies House PSC/Directors for Owner / Manager
+  // Multi-Tier Corporate Hierarchy: resolve GLEIF LEI + UK Companies House PSC/Directors + MagicPort Company Page for Owner / Manager
   const ownerLookupTarget =
     mergedVesselFacts.registeredOwner || mergedVesselFacts.ismManager || mergedVesselFacts.commercialOperator;
-  const [ownerGleifIntel, ownerUkChIntel] = await Promise.all([
+  const preferredMagicPortOperatorName =
+    mergedVesselFacts.ismManager ||
+    mergedVesselFacts.commercialOperator ||
+    mergedVesselFacts.registeredOwner ||
+    query;
+  const bestMagicPortOperatorUrl =
+    magicPortIntel.ownerManagerLinks.length > 0
+      ? [...magicPortIntel.ownerManagerLinks].sort(
+          (a, b) =>
+            scoreMagicPortCompanySlug(b, preferredMagicPortOperatorName) -
+            scoreMagicPortCompanySlug(a, preferredMagicPortOperatorName)
+        )[0]
+      : null;
+
+  const [ownerGleifIntel, ownerUkChIntel, ownerMagicPortCompany] = await Promise.all([
     ownerLookupTarget && !gleifIntel.leiCode
       ? fetchGleifIntel(cleanCompanyLegalName(ownerLookupTarget))
       : Promise.resolve(null),
     ownerLookupTarget && !ukChIntelPrimary.companyNumber
       ? fetchUkCompaniesHouseIntel(cleanCompanyLegalName(ownerLookupTarget))
       : Promise.resolve(null),
+    !magicPortCompanyPrimary.summary && (bestMagicPortOperatorUrl || ownerLookupTarget)
+      ? fetchMagicPortCompanyIntel(
+          cleanCompanyLegalName(preferredMagicPortOperatorName),
+          bestMagicPortOperatorUrl
+        )
+      : Promise.resolve(null),
   ]);
   const effectiveGleif = gleifIntel.leiCode ? gleifIntel : (ownerGleifIntel ?? gleifIntel);
   const effectiveUkCh = ukChIntelPrimary.companyNumber
     ? ukChIntelPrimary
     : (ownerUkChIntel ?? ukChIntelPrimary);
+  const effectiveMagicPortCompany = magicPortCompanyPrimary.summary
+    ? magicPortCompanyPrimary
+    : (ownerMagicPortCompany ?? magicPortCompanyPrimary);
 
   if (effectiveGleif.ultimateParentName || effectiveGleif.directParentName) {
     mergedVesselFacts.beneficialOwner =
@@ -1295,6 +1738,7 @@ Tasks:
     ...geminiResult.sources,
     ...vfIntel.sources,
     ...(magicPortIntel.source ? [magicPortIntel.source] : []),
+    ...(effectiveMagicPortCompany.source ? [effectiveMagicPortCompany.source] : []),
     ...(mstIntel.source ? [mstIntel.source] : []),
     ...wikiIntel.sources,
     ...effectiveGleif.sources,
@@ -1309,6 +1753,7 @@ Tasks:
     mergedVesselFacts.ismManager,
     mergedVesselFacts.commercialOperator,
     mergedVesselFacts.registeredOwner,
+    effectiveMagicPortCompany.companyPatch.companyName,
   ].filter((v): v is string => Boolean(v));
 
   const operatorHints =
@@ -1326,9 +1771,15 @@ Tasks:
     detected = { websiteUrl: null, domain: null };
   }
 
-  let resolvedWebsite = detected.websiteUrl || wikiIntel.officialWebsite;
+  let resolvedWebsite =
+    detected.websiteUrl ||
+    wikiIntel.officialWebsite ||
+    effectiveMagicPortCompany.companyPatch.officialWebsite ||
+    null;
   let resolvedDomain =
-    detected.domain || extractDomainFromUrl(wikiIntel.officialWebsite);
+    detected.domain ||
+    extractDomainFromUrl(wikiIntel.officialWebsite) ||
+    extractDomainFromUrl(effectiveMagicPortCompany.companyPatch.officialWebsite);
 
   // Phase 1C: Vessel-to-Operator Official Website Bridge!
   // Check both ISM Manager and Commercial Operator via Wikipedia/Wikidata + Bing so any subsidiary/acquisition resolves accurately
@@ -1491,6 +1942,7 @@ Tasks:
       vesselName: mergedVesselFacts.vesselName || (isConfirmedVessel ? query : null),
       entities: [
         query,
+        effectiveMagicPortCompany.companyPatch.companyName,
         mergedVesselFacts.registeredOwner,
         mergedVesselFacts.ismManager,
         mergedVesselFacts.commercialOperator,
@@ -1498,7 +1950,9 @@ Tasks:
         effectiveGleif.directParentName,
         ...effectiveUkCh.beneficialOwners,
       ],
-      magicPortSanctions: mergedVesselFacts.sanctionsStatus,
+      magicPortSanctions:
+        mergedVesselFacts.sanctionsStatus ||
+        effectiveMagicPortCompany.companyPatch.sanctionsScreening,
     }),
   ]);
 
@@ -1581,6 +2035,8 @@ Tasks:
     ...ddgDomainSearch.emails,
     ...rdapIntel.emails,
     ...waybackIntel.emails,
+    ...magicPortIntel.emails,
+    ...effectiveMagicPortCompany.contacts.map((c) => c.email),
   ]);
   for (const s of [
     ...domainEmailSearch.results.slice(0, 3),
@@ -1620,7 +2076,8 @@ Detected official domain: "${effectiveDomain || 'Unknown'}"
 === MULTI-ENGINE AI RESEARCH ===
 ${combinedResearchText || 'None (use live registries below)'}
 ${vfIntel.summary ? `\n=== VESSELFINDER LIVE RECORD ===\n${vfIntel.summary}` : ''}
-${magicPortIntel.summary ? `\n=== MAGICPORT OWNERSHIP & SANCTIONS REGISTRY ===\n${magicPortIntel.summary}` : ''}
+${magicPortIntel.summary ? `\n=== MAGICPORT VESSEL OWNERSHIP & SANCTIONS REGISTRY ===\n${magicPortIntel.summary}` : ''}
+${effectiveMagicPortCompany.summary ? `\n=== MAGICPORT COMPANY & FLEET REGISTRY ===\n${effectiveMagicPortCompany.summary}` : ''}
 ${mstIntel.summary ? `\n=== MYSHIPTRACKING LIVE AIS ===\n${mstIntel.summary}` : ''}
 ${wikiIntel.summary ? `\n=== WIKIPEDIA / WIKIDATA ===\n${wikiIntel.summary}` : ''}
 ${operatorWikiIntel.summary ? `\n=== OPERATOR WIKIPEDIA / WIKIDATA ===\n${operatorWikiIntel.summary}` : ''}
@@ -1858,6 +2315,7 @@ CRITICAL RULES:
   // Rich Deterministic Fallback if Gemini JSON Synthesis failed OR omitted key overview fields
   if (!parsed.company?.companyName) {
     const inferredCompanyName =
+      effectiveMagicPortCompany.companyPatch.companyName ||
       primaryOperatorRaw ||
       effectiveGleif.legalName ||
       (effectiveDomain ? effectiveDomain.split('.')[0].toUpperCase() : query);
@@ -1865,16 +2323,26 @@ CRITICAL RULES:
     parsed.queryType = parsed.vessel ? 'vessel' : 'company';
     parsed.company = {
       companyName: inferredCompanyName,
-      officialWebsite: effectiveWebsite,
-      officialDomain: effectiveDomain,
-      headquarters: effectiveGleif.hqCity || null,
-      country: effectiveGleif.country || null,
-      maritimeSector: parsed.vessel?.vesselType || 'Maritime Shipping & Fleet Operations',
+      officialWebsite:
+        effectiveWebsite || effectiveMagicPortCompany.companyPatch.officialWebsite || null,
+      officialDomain:
+        effectiveDomain ||
+        extractDomainFromUrl(effectiveMagicPortCompany.companyPatch.officialWebsite),
+      headquarters:
+        effectiveMagicPortCompany.companyPatch.headquarters || effectiveGleif.hqCity || null,
+      country:
+        effectiveMagicPortCompany.companyPatch.country || effectiveGleif.country || null,
+      fleetSummary: effectiveMagicPortCompany.companyPatch.fleetSummary || null,
+      maritimeSector:
+        effectiveMagicPortCompany.companyPatch.maritimeSector ||
+        parsed.vessel?.vesselType ||
+        'Maritime Shipping & Fleet Operations',
     };
   }
 
   if (!parsed.company.overviewEn) {
     const wikiExtractEn =
+      effectiveMagicPortCompany.companyPatch.overviewEn ||
       operatorWikiIntel.summary ||
       wikiIntel.summary ||
       crawlResult.siteSummary ||
@@ -2074,6 +2542,22 @@ CRITICAL RULES:
         sourceNote: b2bContact.sourceNote,
       });
       if (b2bContact.email) existingEmailSet.add(b2bContact.email);
+    }
+  }
+
+  // Merge MagicPort Registry contacts (published operations/management emails & direct contact persons)
+  for (const mpContact of effectiveMagicPortCompany.contacts) {
+    if (!existingEmailSet.has(mpContact.email)) {
+      rawContacts.push({
+        name: mpContact.name,
+        role: mpContact.role,
+        department: mpContact.department,
+        email: mpContact.email,
+        isInferredPattern: false,
+        sourceUrl: mpContact.sourceUrl,
+        sourceNote: mpContact.sourceNote,
+      });
+      existingEmailSet.add(mpContact.email);
     }
   }
 
@@ -2290,6 +2774,7 @@ CRITICAL RULES:
     ...b2bIntel.activeProviders.map((p) => providerLabelMap[p]),
     ...(vfIntel.summary ? ['VesselFinder Live AIS'] : []),
     ...(magicPortIntel.summary ? ['MagicPort Ownership & Sanctions'] : []),
+    ...(effectiveMagicPortCompany.summary ? ['MagicPort Company & Fleet Registry'] : []),
     ...(mstIntel.summary ? ['MyShipTracking AIS'] : []),
     ...(datalasticPatch ? ['Datalastic Live AIS'] : []),
     ...(isConfirmedVessel || mergedVesselFacts.aisLastReport
@@ -2396,23 +2881,38 @@ CRITICAL RULES:
     queryType: parsed.queryType ?? (parsed.vessel ? 'vessel' : 'company'),
     vessel: parsed.vessel ?? null,
     company: {
-      companyName: parsed.company?.companyName || b2bIntel.companyPatch.companyName || query,
+      companyName:
+        parsed.company?.companyName ||
+        effectiveMagicPortCompany.companyPatch.companyName ||
+        b2bIntel.companyPatch.companyName ||
+        query,
       companyNameAr: parsed.company?.companyNameAr ?? null,
       officialWebsite:
-        finalWebsiteAligned ?? parsed.company?.officialWebsite ?? resolvedWebsite,
+        finalWebsiteAligned ??
+        parsed.company?.officialWebsite ??
+        effectiveMagicPortCompany.companyPatch.officialWebsite ??
+        resolvedWebsite,
       officialDomain: finalOfficialDomain,
       headquarters:
         parsed.company?.headquarters ??
+        effectiveMagicPortCompany.companyPatch.headquarters ??
         b2bIntel.companyPatch.headquarters ??
         effectiveGleif.hqCity ??
         null,
       country:
         parsed.company?.country ??
+        effectiveMagicPortCompany.companyPatch.country ??
         b2bIntel.companyPatch.country ??
         effectiveGleif.country ??
         null,
-      fleetSummary: parsed.company?.fleetSummary ?? null,
-      maritimeSector: parsed.company?.maritimeSector ?? null,
+      fleetSummary:
+        parsed.company?.fleetSummary ??
+        effectiveMagicPortCompany.companyPatch.fleetSummary ??
+        null,
+      maritimeSector:
+        parsed.company?.maritimeSector ??
+        effectiveMagicPortCompany.companyPatch.maritimeSector ??
+        null,
       corporateEmailPattern: resolvedCorporatePattern,
       leiCode: effectiveGleif.leiCode ?? null,
       parentGroup:
@@ -2425,9 +2925,22 @@ CRITICAL RULES:
         effectiveUkCh.beneficialOwners.length > 0
           ? effectiveUkCh.beneficialOwners
           : undefined,
-      sanctionsScreening: sanctionsResult.summaryEn,
+      sanctionsScreening:
+        effectiveMagicPortCompany.companyPatch.sanctionsScreening &&
+        /^ALERT/i.test(effectiveMagicPortCompany.companyPatch.sanctionsScreening) &&
+        !/^ALERT/i.test(sanctionsResult.summaryEn)
+          ? `${effectiveMagicPortCompany.companyPatch.sanctionsScreening} | ${sanctionsResult.summaryEn}`
+          : effectiveMagicPortCompany.companyPatch.sanctionsScreening &&
+              /Elevated Risk/i.test(effectiveMagicPortCompany.companyPatch.sanctionsScreening) &&
+              !/^ALERT/i.test(sanctionsResult.summaryEn)
+            ? `${sanctionsResult.summaryEn} · MagicPort: Elevated Risk`
+            : sanctionsResult.summaryEn,
       overviewAr: parsed.company?.overviewAr ?? null,
-      overviewEn: parsed.company?.overviewEn ?? b2bIntel.companyPatch.overviewEn ?? null,
+      overviewEn:
+        parsed.company?.overviewEn ??
+        effectiveMagicPortCompany.companyPatch.overviewEn ??
+        b2bIntel.companyPatch.overviewEn ??
+        null,
     },
     contacts: verifiedContacts,
     directCrawlEmails: activeCrawlResult.emails,

@@ -1335,6 +1335,14 @@ export default function App() {
                               </span>
                             </span>
                           )}
+                          {result.company.fleetSummary && (
+                            <span className="text-slate-500">
+                              {lang === 'ar' ? 'الأسطول: ' : 'Fleet: '}
+                              <span className="font-medium text-slate-800" dir="ltr">
+                                {result.company.fleetSummary}
+                              </span>
+                            </span>
+                          )}
                           {result.company.parentGroup && (
                             <span className="text-slate-500">
                               {lang === 'ar' ? 'المجموعة المالكة (UBO): ' : 'Parent Group: '}
